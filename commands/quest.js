@@ -127,6 +127,10 @@ async function waitEnrollmentBlock(interaction, state, retryAfterSec, lang) {
     return state.isRunning;
 }
 
+/**
+ * يجيب المهام المخصصة لهذا الحساب فقط (حسب التوكن)
+ * من endpoint: /quests/@me — مو قائمة عامة
+ */
 async function fetchActiveQuests(token) {
     const headers = getHeaders(token);
     const resp = await fetch('https://discord.com/api/v9/quests/@me', { headers });
@@ -137,20 +141,32 @@ async function fetchActiveQuests(token) {
     const data = JSON.parse(respText);
     const blockedUntil = data.quest_enrollment_blocked_until || null;
     const allQuests = data.quests || [];
+    const excludedIds = new Set((data.excluded_quests || []).map(x => String(x?.id || x)));
     const foundQuests = [];
+    const now = Date.now();
+
     for (const q of allQuests) {
         if (q.id === '1412491570820812933') continue;
+        if (excludedIds.has(String(q.id))) continue;
+
         const cfg = { ...(q.config || {}) };
         if (q.traffic_metadata_raw != null) cfg.traffic_metadata_raw = q.traffic_metadata_raw;
         if (q.traffic_metadata_sealed != null) cfg.traffic_metadata_sealed = q.traffic_metadata_sealed;
         cfg._questRoot = q;
         q.config = cfg;
 
+        // ما بدأت بعد
+        const startsAt = cfg.starts_at || cfg.startsAt;
+        if (startsAt) {
+            try { if (now < new Date(startsAt).getTime()) continue; } catch { }
+        }
+        // منتهية
         const expiresAt = cfg.expires_at || cfg.expiresAt;
         if (expiresAt) {
-            try { if (new Date() > new Date(expiresAt)) continue; } catch { }
+            try { if (now > new Date(expiresAt).getTime()) continue; } catch { }
         }
-        const userStatus = q.user_status;
+        // مكتملة لهذا الحساب
+        const userStatus = q.user_status || q.userStatus;
         if (userStatus) {
             const completed = userStatus.completed_at || userStatus.completedAt;
             if (completed) continue;
