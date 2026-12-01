@@ -128,8 +128,43 @@ async function waitEnrollmentBlock(interaction, state, retryAfterSec, lang) {
 }
 
 /**
- * يجيب المهام المخصصة لهذا الحساب فقط (حسب التوكن)
- * من endpoint: /quests/@me — مو قائمة عامة
+ * يتحقق من التوكن ويجيب معلومات الحساب (username) عشان نتأكد إنه توكن الشخص نفسه
+ */
+async function verifyToken(token) {
+    try {
+        const headers = getHeaders(token);
+        const resp = await fetch('https://discord.com/api/v9/users/@me', { headers });
+        if (resp.status === 401 || resp.status === 403) {
+            return { ok: false, status: resp.status, user: null };
+        }
+        if (resp.status !== 200) {
+            return { ok: false, status: resp.status, user: null };
+        }
+        const user = await resp.json();
+        const username = user.global_name || user.username || 'Unknown';
+        const tag = user.discriminator && user.discriminator !== '0'
+            ? `${user.username}#${user.discriminator}`
+            : username;
+        return {
+            ok: true,
+            status: 200,
+            user: {
+                id: user.id,
+                username: user.username,
+                global_name: user.global_name,
+                tag,
+                display: tag,
+            },
+        };
+    } catch (err) {
+        return { ok: false, status: 0, user: null, error: err.message };
+    }
+}
+
+/**
+ * يجيب المهام المخصصة لهذا الحساب فقط (حسب التوكن اللي حطه المستخدم)
+ * من endpoint: /quests/@me — مو قائمة عامة ولا من توكن ثاني
+ * يفلتر: excluded + منتهية + مكتملة + ما بدأت بعد
  */
 async function fetchActiveQuests(token) {
     const headers = getHeaders(token);
@@ -138,7 +173,12 @@ async function fetchActiveQuests(token) {
     if (resp.status !== 200) {
         return { ok: false, status: resp.status, text: respText, quests: [] };
     }
-    const data = JSON.parse(respText);
+    let data;
+    try {
+        data = JSON.parse(respText);
+    } catch {
+        return { ok: false, status: resp.status, text: respText, quests: [] };
+    }
     const blockedUntil = data.quest_enrollment_blocked_until || null;
     const allQuests = data.quests || [];
     const excludedIds = new Set((data.excluded_quests || []).map(x => String(x?.id || x)));
@@ -146,7 +186,9 @@ async function fetchActiveQuests(token) {
     const now = Date.now();
 
     for (const q of allQuests) {
+        if (!q || !q.id) continue;
         if (q.id === '1412491570820812933') continue;
+        // مهام مستبعدة من هذا الحساب (ما تقدر تشارك فيها)
         if (excludedIds.has(String(q.id))) continue;
 
         const cfg = { ...(q.config || {}) };
@@ -165,12 +207,13 @@ async function fetchActiveQuests(token) {
         if (expiresAt) {
             try { if (now > new Date(expiresAt).getTime()) continue; } catch { }
         }
-        // مكتملة لهذا الحساب
+        // مكتملة لهذا الحساب فقط
         const userStatus = q.user_status || q.userStatus;
         if (userStatus) {
             const completed = userStatus.completed_at || userStatus.completedAt;
             if (completed) continue;
         }
+        // نضيف فقط المهام اللي رجعت من /quests/@me لهذا التوكن
         foundQuests.push(q);
     }
     return {
@@ -181,6 +224,7 @@ async function fetchActiveQuests(token) {
         total: allQuests.length,
         blockedUntil,
         excluded: data.excluded_quests || [],
+        excludedCount: excludedIds.size,
     };
 }
 
@@ -299,6 +343,22 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
     await interaction.deferReply({ ephemeral: true });
 
     try {
+        // 1) تحقق من التوكن أولاً — عشان نعرف إنه حساب الشخص نفسه
+        const verified = await verifyToken(token);
+        if (!verified.ok) {
+            if (verified.status === 401 || verified.status === 403) {
+                setTokenValid(interaction.user.id, false);
+                return interaction.editReply({
+                    content: `❌ **التوكن منتهي / غير صالح**\nجدّده من \`/script\` بعدين أعد الأمر.`,
+                });
+            }
+            return interaction.editReply({
+                content: t(lang, 'error') + ` (تحقق التوكن فشل — API ${verified.status || '?'})`,
+            });
+        }
+        const accountLabel = verified.user.display || verified.user.username || verified.user.id;
+
+        // 2) المهام من /quests/@me بنفس التوكن فقط (ما نستخدم توكن أي شخص ثاني)
         const result = await fetchActiveQuests(token);
         if (!result.ok) {
             if (result.status === 401) {
@@ -319,6 +379,7 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
                     return interaction.editReply({
                         content: [
                             '⛔ **ديسكورد حاجب التسجيل بالمهام**',
+                            `الحساب: **${accountLabel}**`,
                             `المتبقي تقريباً: **~${hoursLeft} ساعة**`,
                             `يفك: <t:${untilTs}:f> (<t:${untilTs}:R>)`,
                             'Enrollment blocked — ارجع بعد هذا الوقت.',
@@ -329,7 +390,13 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
         }
 
         if (!result.quests.length) {
-            return interaction.editReply({ content: t(lang, 'no_active_quests') });
+            return interaction.editReply({
+                content: [
+                    `🔑 **الحساب:** ${accountLabel}`,
+                    t(lang, 'no_active_quests'),
+                    result.excludedCount ? `_(تم استبعاد ${result.excludedCount} مهمة غير متاحة لهذا الحساب)_` : '',
+                ].filter(Boolean).join('\n'),
+            });
         }
 
         userQuestState.set(interaction.user.id, {
@@ -345,6 +412,7 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
             questConfig: null,
             selectedQuest: null,
             lastFinishedAt: 0, // لفرض cooldown بين المهام اليدوية
+            accountLabel,
         });
 
         const selectMenu = buildQuestSelectMenu(result.quests);
@@ -353,13 +421,14 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
 
         await interaction.editReply({
             content: [
-                `🔑 **التوكن:** شغال ✅`,
+                `🔑 **الحساب:** **${accountLabel}** (توكنك فقط)`,
                 t(lang, 'quest_found', { count: result.quests.length }),
+                result.excludedCount ? `🚫 تم استبعاد **${result.excludedCount}** مهمة غير متاحة لهذا الحساب` : '',
                 t(lang, 'select_quest'),
                 isVipMode ? '⚡ **VIP** — 4m · Auto All (أولوية في الطابور)' : '📋 **Normal** — 120s بين المهام اليدوية',
                 '',
                 '⏹️ Stop يظهر مع بدء المهمة / أثناء التشغيل.',
-            ].join('\n'),
+            ].filter(Boolean).join('\n'),
             components: [menuRow, btnRow],
         });
     } catch (err) {
@@ -447,9 +516,20 @@ async function handleClaim(client, interaction) {
     }
 
     await interaction.deferReply({ ephemeral: true });
-    const headers = getHeaders(token);
 
     try {
+        // تحقق من التوكن أولاً
+        const verified = await verifyToken(token);
+        if (!verified.ok) {
+            if (verified.status === 401 || verified.status === 403) {
+                setTokenValid(interaction.user.id, false);
+                return interaction.editReply({ content: t(lang, 'token_invalid') });
+            }
+            return interaction.editReply({ content: t(lang, 'error') + ` (token check ${verified.status || '?'})` });
+        }
+        const accountLabel = verified.user.display || verified.user.username || verified.user.id;
+
+        const headers = getHeaders(token);
         const resp = await fetch('https://discord.com/api/v9/quests/@me', { headers });
         if (resp.status === 401) {
             setTokenValid(interaction.user.id, false);
@@ -492,12 +572,12 @@ async function handleClaim(client, interaction) {
 
         if (!claimable.length) {
             return interaction.editReply({
-                content: `${EMOJIES.success} No Orb rewards ready to claim.\nFinish quests with \`/vip-quest\` first.`,
+                content: `🔑 **الحساب:** ${accountLabel}\n${EMOJIES.success} No Orb rewards ready to claim.\nFinish quests with \`/vip-quest\` first.`,
             });
         }
 
         await interaction.editReply({
-            content: `${EMOJIES.orbs} Found **${claimable.length}** reward(s). Claiming in order...`,
+            content: `🔑 **الحساب:** ${accountLabel}\n${EMOJIES.orbs} Found **${claimable.length}** reward(s). Claiming in order...`,
         });
 
         const results = [];
