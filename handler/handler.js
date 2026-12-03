@@ -86,6 +86,7 @@ function detectTaskName(tasks) {
     const TASK_PRIORITY = [
         'WATCH_VIDEO',
         'WATCH_VIDEO_ON_MOBILE',
+        'PLAY_ON_DESKTOP_V2',
         'PLAY_ON_DESKTOP',
         'STREAM_ON_DESKTOP',
         'PLAY_ACTIVITY',
@@ -96,11 +97,53 @@ function detectTaskName(tasks) {
 }
 
 function isPlayTask(taskName) {
-    return typeof taskName === 'string' && (taskName === 'PLAY_ON_DESKTOP' || taskName.startsWith('PLAY_ON_'));
+    return typeof taskName === 'string' && (
+        taskName === 'PLAY_ON_DESKTOP' ||
+        taskName === 'PLAY_ON_DESKTOP_V2' ||
+        taskName.startsWith('PLAY_ON_')
+    );
 }
 
 function isStreamTask(taskName) {
     return taskName === 'STREAM_ON_DESKTOP' || (typeof taskName === 'string' && taskName.startsWith('STREAM_'));
+}
+
+/**
+ * Extract progress seconds from heartbeat/video response.
+ * Discord returns progress keyed by the exact task name (e.g. PLAY_ON_DESKTOP_V2).
+ * Prefer the known taskName, then common aliases, then any numeric value.
+ */
+function extractProgressValue(prog, taskName, fallback = 0) {
+    if (!prog || typeof prog !== 'object') return fallback;
+
+    // 1) Exact task name
+    if (taskName && prog[taskName] && typeof prog[taskName].value === 'number') {
+        return prog[taskName].value;
+    }
+
+    // 2) Common play / stream / activity keys (order matters)
+    const aliases = [
+        'PLAY_ON_DESKTOP_V2',
+        'PLAY_ON_DESKTOP',
+        'PLAY_ON_XBOX',
+        'PLAY_ON_PLAYSTATION',
+        'STREAM_ON_DESKTOP',
+        'PLAY_ACTIVITY',
+        'WATCH_VIDEO',
+        'WATCH_VIDEO_ON_MOBILE',
+    ];
+    for (const key of aliases) {
+        if (prog[key] && typeof prog[key].value === 'number') {
+            return prog[key].value;
+        }
+    }
+
+    // 3) Any entry that has a numeric .value
+    for (const p of Object.values(prog)) {
+        if (p && typeof p.value === 'number') return p.value;
+    }
+
+    return fallback;
 }
 
 /**
@@ -130,8 +173,8 @@ function getApplicationId(questConfig, taskName = null) {
     if (taskName && tasks[taskName]) candidates.push(tasks[taskName]);
     // Otherwise scan all tasks (priority order helps)
     const priority = [
-        'PLAY_ON_DESKTOP',
         'PLAY_ON_DESKTOP_V2',
+        'PLAY_ON_DESKTOP',
         'PLAY_ON_XBOX',
         'PLAY_ON_PLAYSTATION',
         'STREAM_ON_DESKTOP',
@@ -431,16 +474,12 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
 
         const data = await resp.json();
         const prog = data?.progress || {};
-        secondsDone = prog.PLAY_ON_DESKTOP?.value
-            ?? prog.PLAY_ON_XBOX?.value
-            ?? prog.PLAY_ON_PLAYSTATION?.value
-            ?? Object.values(prog).find(p => p && typeof p.value === 'number')?.value
-            ?? secondsDone
-            ?? 0;
+        secondsDone = extractProgressValue(prog, taskName, secondsDone);
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                progressLines.push('[STUCK] progress frozen — stop');
+                const keys = Object.keys(prog || {}).join(',') || 'none';
+                progressLines.push(`[STUCK] progress frozen (keys: ${keys}, task: ${taskName || '?'}) — stop`);
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
@@ -539,16 +578,13 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
 
         const data = await resp.json();
         const prog = data?.progress || {};
-        secondsDone = prog.STREAM_ON_DESKTOP?.value
-            ?? prog.PLAY_ACTIVITY?.value
-            ?? Object.values(prog).find(p => p && typeof p.value === 'number')?.value
-            ?? secondsDone
-            ?? 0;
+        secondsDone = extractProgressValue(prog, 'STREAM_ON_DESKTOP', secondsDone);
 
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                progressLines.push('[STUCK] progress frozen — stop');
+                const keys = Object.keys(prog || {}).join(',') || 'none';
+                progressLines.push(`[STUCK] progress frozen (keys: ${keys}) — stop`);
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
@@ -645,11 +681,13 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
         }
 
         const data = await resp.json();
-        secondsDone = data?.progress?.PLAY_ACTIVITY?.value || secondsDone || 0;
+        const prog = data?.progress || {};
+        secondsDone = extractProgressValue(prog, 'PLAY_ACTIVITY', secondsDone);
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                progressLines.push('[STUCK] progress frozen — stop');
+                const keys = Object.keys(prog || {}).join(',') || 'none';
+                progressLines.push(`[STUCK] progress frozen (keys: ${keys}) — stop`);
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
