@@ -219,15 +219,15 @@ async function checkScheduledAutoQuests() {
 function startNotifierLoops(client) {
     notifierClient = client;
     initKnownQuests().catch(() => {});
-    // Token-based new quests every 2 minutes
+    // كل 5 دقائق — أقل ضغط على /quests/@me
     setInterval(() => {
         checkNewQuests().catch(err => console.error('[Notifier] interval error:', err.message));
-    }, 2 * 60 * 1000);
+    }, 5 * 60 * 1000);
 
-    // Scheduled auto every 20 seconds
+    // Scheduled auto كل 45 ثانية (كان 20)
     setInterval(() => {
         checkScheduledAutoQuests().catch(err => console.error('[Notifier] schedule error:', err.message));
-    }, 20 * 1000);
+    }, 45 * 1000);
 
     // DB backup every 6 hours (+ once on start)
     try { backupDatabase(); } catch { }

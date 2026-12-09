@@ -14,7 +14,7 @@ const { config } = require('../utils/config');
 const { t, getLanguageOptions, LANGUAGES } = require('../utils/i18n');
 const { isGuildMember, isStarter, isVip } = require('../utils/permissions');
 const { isOwner } = require('../utils/guards');
-const { setLanguage } = require('../database/db');
+const { setLanguage, hasStarted, getLanguage } = require('../database/db');
 
 async function handleStart(client, interaction) {
     const userId = interaction.user.id;
@@ -48,6 +48,34 @@ async function handleStart(client, interaction) {
                 ephemeral: true,
             });
         }
+    }
+
+    // لو مسجّل قبل — ما يلزمه start مرة ثانية (يقدر يغيّر اللغة فقط)
+    if (hasStarted(userId)) {
+        const lang = getLanguage(userId);
+        const langInfo = LANGUAGES[lang] || { name: lang, flag: '' };
+        return interaction.reply({
+            content: [
+                `✅ **أنت مسجّل مسبقاً** — ما تحتاج \`/start\` مرة ثانية.`,
+                `اللغة الحالية: ${langInfo.flag} **${langInfo.name}**`,
+                '',
+                'إذا تبي تغيّر اللغة، اختار من القائمة تحت.',
+                'الأوامر: `/quest` · `/vip-quest` · `/my-quests` · `/stats`',
+            ].join('\n'),
+            components: [
+                new ActionRowBuilder().addComponents(
+                    new StringSelectMenuBuilder()
+                        .setCustomId('start_lang_select')
+                        .setPlaceholder('🌐 Change language / تغيير اللغة')
+                        .addOptions(
+                            getLanguageOptions().map(o =>
+                                new StringSelectMenuOptionBuilder().setLabel(o.label).setValue(o.value)
+                            )
+                        )
+                ),
+            ],
+            ephemeral: true,
+        });
     }
 
     const options = getLanguageOptions().map(o =>

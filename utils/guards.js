@@ -5,7 +5,7 @@
 ╚══════════════════════════════════════════════════════════════════════╝
 */
 const { config } = require('./config');
-const { getLanguage, getTokenRow, isBlacklisted } = require('../database/db');
+const { getLanguage, getTokenRow, isBlacklisted, hasStarted } = require('../database/db');
 const { t } = require('./i18n');
 const { isGuildMember, isStarter, isVip } = require('./permissions');
 
@@ -43,9 +43,10 @@ async function requireServer(client, interaction) {
 
 async function requireLanguage(interaction) {
     const userId = interaction.user.id;
+    // مرة واحدة /start تكفي — لو اختار لغة أو started=1 ما يطلب مرة ثانية
+    if (hasStarted(userId)) return false;
     const row = getTokenRow(userId);
-    const hasLang = row && row.language;
-    if (hasLang) return false;
+    if (row && row.language) return false;
 
     await interaction.reply({
         content: '⚠️ لازم تستخدم `/start` أولاً واختار لغتك.\nYou must use `/start` first and choose your language.',

@@ -21,8 +21,10 @@ const {
     getToken, setToken, getUserStats, getFirstToken, getTokenRow,
     getLanguage, setTokenValid, setSetting, getSetting,
     shouldSendClaimReminder, markClaimReminderSent,
+    saveActiveQueue, updateActiveQueue, getActiveQueue, deleteActiveQueue, getRunningQueues,
+    releaseProxyFromUser, assignProxyToUser, getUserProxyAssignment,
 } = require('../database/db');
-const { solveQuest, stopQuestTask } = require('../handler/handler');
+const { solveQuest, stopQuestTask, autoSolveQuest } = require('../handler/handler');
 const { buildQuestEmbed, extractQuestInfo, isManualTaskName } = require('../utils/questCard');
 const { t } = require('../utils/i18n');
 const { isVip, isGuildMember, isStarter } = require('../utils/permissions');
@@ -31,8 +33,9 @@ const { config } = require('../utils/config');
 
 const userQuestState = new Map();
 
-const COOLDOWN_NORMAL = 120; // 120 ثانية — لما يختار المهمة يدوياً
-const COOLDOWN_VIP = 240;    // 4 دقائق — Auto All بين كل مهمة والمهمة اللي بعدها
+// كولداون أطول = أقل ضغط على ديسكورد وأقل Rate Limit
+const COOLDOWN_NORMAL = 180; // 3 دقائق بين المهام اليدوية
+const COOLDOWN_VIP = 300;    // 5 دقائق بين مهام Auto All
 
 /** Estimate total Auto All time: sum of quest minutes + cooldowns between them */
 function estimateQueueTime(quests, cooldownSec) {
@@ -162,9 +165,8 @@ async function verifyToken(token) {
 }
 
 /**
- * يجيب المهام المخصصة لهذا الحساب فقط (حسب التوكن اللي حطه المستخدم)
- * من endpoint: /quests/@me — مو قائمة عامة ولا من توكن ثاني
- * يفلتر: excluded + منتهية + مكتملة + ما بدأت بعد
+ * يجيب المهام المخصصة لهذا الحساب فقط (حسب التوكن)
+ * من endpoint: /quests/@me
  */
 async function fetchActiveQuests(token) {
     const headers = getHeaders(token);
@@ -188,7 +190,6 @@ async function fetchActiveQuests(token) {
     for (const q of allQuests) {
         if (!q || !q.id) continue;
         if (q.id === '1412491570820812933') continue;
-        // مهام مستبعدة من هذا الحساب (ما تقدر تشارك فيها)
         if (excludedIds.has(String(q.id))) continue;
 
         const cfg = { ...(q.config || {}) };
@@ -207,13 +208,12 @@ async function fetchActiveQuests(token) {
         if (expiresAt) {
             try { if (now > new Date(expiresAt).getTime()) continue; } catch { }
         }
-        // مكتملة لهذا الحساب فقط
+        // مكتملة لهذا الحساب
         const userStatus = q.user_status || q.userStatus;
         if (userStatus) {
             const completed = userStatus.completed_at || userStatus.completedAt;
             if (completed) continue;
         }
-        // نضيف فقط المهام اللي رجعت من /quests/@me لهذا التوكن
         foundQuests.push(q);
     }
     return {
@@ -394,7 +394,6 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
                 content: [
                     `🔑 **الحساب:** ${accountLabel}`,
                     t(lang, 'no_active_quests'),
-                    result.excludedCount ? `_(تم استبعاد ${result.excludedCount} مهمة غير متاحة لهذا الحساب)_` : '',
                 ].filter(Boolean).join('\n'),
             });
         }
@@ -411,7 +410,7 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
             qName: null,
             questConfig: null,
             selectedQuest: null,
-            lastFinishedAt: 0, // لفرض cooldown بين المهام اليدوية
+            lastFinishedAt: 0,
             accountLabel,
         });
 
@@ -423,9 +422,8 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
             content: [
                 `🔑 **الحساب:** **${accountLabel}** (توكنك فقط)`,
                 t(lang, 'quest_found', { count: result.quests.length }),
-                result.excludedCount ? `🚫 تم استبعاد **${result.excludedCount}** مهمة غير متاحة لهذا الحساب` : '',
                 t(lang, 'select_quest'),
-                isVipMode ? '⚡ **VIP** — 4m · Auto All (أولوية في الطابور)' : '📋 **Normal** — 120s بين المهام اليدوية',
+                isVipMode ? '⚡ **VIP** — 5m · Auto All' : '📋 **Normal** — 3m بين المهام اليدوية',
                 '',
                 '⏹️ Stop يظهر مع بدء المهمة / أثناء التشغيل.',
             ].filter(Boolean).join('\n'),
@@ -656,6 +654,8 @@ async function handleQuestInteraction(client, interaction) {
         if (state) {
             state.isRunning = false;
             if (state.qId) stopQuestTask(userId, state.qId);
+            try { deleteActiveQueue(userId); } catch { }
+            try { releaseProxyFromUser(userId); } catch { }
             // لا نحذف الـ state فوراً أثناء الطابور؛ isRunning=false يكفي يوقف الحلقات
             try {
                 await interaction.update({
@@ -665,6 +665,8 @@ async function handleQuestInteraction(client, interaction) {
                 return;
             } catch { }
         }
+        try { deleteActiveQueue(userId); } catch { }
+        try { releaseProxyFromUser(userId); } catch { }
         return interaction.reply({ content: '⏹️ تم الإيقاف.', ephemeral: true });
     }
 
@@ -688,7 +690,7 @@ async function handleQuestInteraction(client, interaction) {
         });
     }
 
-    // Auto All run with selected mode
+    // Auto All — اختيار النوع ثم بانل تأكيد (أسماء + مدة كل مهمة)
     if (interaction.isButton() && interaction.customId.startsWith('quest_auto_mode_')) {
         if (!state || !state.isVipMode) {
             return interaction.reply({ content: t(lang, 'vip_only'), ephemeral: true });
@@ -711,7 +713,6 @@ async function handleQuestInteraction(client, interaction) {
             });
         }
 
-        // استبعد مهام Join Server / Collect / Achievement (يدوية)
         const manualSkipped = pool.filter(q => extractQuestInfo(q).isManual);
         pool = pool.filter(q => !extractQuestInfo(q).isManual);
 
@@ -721,20 +722,12 @@ async function handleQuestInteraction(client, interaction) {
                 content: [
                     '📭 ما في مهام أوتوماتيك من هالنوع حالياً.',
                     manualSkipped.length
-                        ? `✋ تم استبعاد ${manualSkipped.length} مهمة يدوية (Join Server / Collect / إنجاز): ${names}${manualSkipped.length > 5 ? '…' : ''}`
+                        ? `✋ تم استبعاد ${manualSkipped.length} مهمة يدوية: ${names}${manualSkipped.length > 5 ? '…' : ''}`
                         : '',
-                    'هالمهام لازم تسويها بنفسك من Quest Home.',
                 ].filter(Boolean).join('\n'),
                 ephemeral: true,
             });
         }
-
-        await interaction.deferUpdate();
-        state.isRunning = true;
-        state.queueMode = true;
-        // Auto All = 240s (4 دقائق) | يدوي = 120s
-        const cooldown = state.isVipMode ? COOLDOWN_VIP : COOLDOWN_NORMAL;
-        const skippedManualCount = manualSkipped.length;
 
         const TASK_ORDER = { WATCH_VIDEO: 0, WATCH_VIDEO_ON_MOBILE: 1, PLAY_ON_DESKTOP: 2, STREAM_ON_DESKTOP: 3, PLAY_ACTIVITY: 4, PLAY_ON_XBOX: 5, PLAY_ON_PLAYSTATION: 6 };
         const quests = pool.sort((a, b) => {
@@ -746,14 +739,95 @@ async function handleQuestInteraction(client, interaction) {
             return (TASK_ORDER[ia.taskName] ?? 9) - (TASK_ORDER[ib.taskName] ?? 9);
         });
 
+        const cooldown = state.isVipMode ? COOLDOWN_VIP : COOLDOWN_NORMAL;
+        const eta = estimateQueueTime(quests, cooldown);
+        const modeLabel = mode === 'video' ? 'فيديو' : mode === 'play' ? 'ألعاب' : 'الكل';
+
+        // احفظ القائمة المؤقتة للتأكيد
+        state.pendingAutoQuests = quests;
+        state.pendingAutoMode = mode;
+        state.pendingManualSkipped = manualSkipped.length;
+
+        const lines = quests.slice(0, 20).map((q, idx) => {
+            const info = extractQuestInfo(q);
+            const mins = info.minutes || '?';
+            return `**${idx + 1}.** ${info.questName} — ⏱ **${mins}m** · ${info.taskLabel || info.taskName || ''}`;
+        });
+        if (quests.length > 20) lines.push(`… +${quests.length - 20} مهمة`);
+
+        const confirmRow = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('quest_auto_confirm').setLabel('ابدأ Auto All').setStyle(ButtonStyle.Success).setEmoji('⚡'),
+            new ButtonBuilder().setCustomId('quest_auto_cancel').setLabel('إلغاء').setStyle(ButtonStyle.Secondary).setEmoji('❌'),
+        );
+
+        return interaction.reply({
+            content: [
+                `📋 **بانل Auto All — ${modeLabel}**`,
+                `عدد المهام: **${quests.length}** · الوقت التقريبي: **${eta.label}**`,
+                manualSkipped.length ? `✋ تم استبعاد ${manualSkipped.length} يدوية` : '',
+                '',
+                ...lines,
+                '',
+                'اضغط **ابدأ Auto All** للمتابعة، أو إلغاء.',
+            ].filter(Boolean).join('\n'),
+            components: [confirmRow],
+            ephemeral: true,
+        });
+    }
+
+    // إلغاء بانل Auto All
+    if (interaction.isButton() && interaction.customId === 'quest_auto_cancel') {
+        if (state) {
+            state.pendingAutoQuests = null;
+            state.pendingAutoMode = null;
+        }
+        return interaction.update({ content: '❌ تم إلغاء Auto All.', components: [] });
+    }
+
+    // تأكيد وتشغيل Auto All
+    if (interaction.isButton() && interaction.customId === 'quest_auto_confirm') {
+        if (!state || !state.isVipMode) {
+            return interaction.reply({ content: t(lang, 'vip_only'), ephemeral: true });
+        }
+        if (state.isRunning) {
+            return interaction.reply({ content: t(lang, 'only_one_running'), ephemeral: true });
+        }
+        const quests = state.pendingAutoQuests || [];
+        const mode = state.pendingAutoMode || 'all';
+        if (!quests.length) {
+            return interaction.reply({ content: '📭 ما في قائمة مهام مؤكدة. افتح Auto All من جديد.', ephemeral: true });
+        }
+
+        await interaction.deferUpdate();
+        state.isRunning = true;
+        state.queueMode = true;
+        const cooldown = state.isVipMode ? COOLDOWN_VIP : COOLDOWN_NORMAL;
+        const skippedManualCount = state.pendingManualSkipped || 0;
         const eta = estimateQueueTime(quests, cooldown);
         const modeLabel = mode === 'video' ? 'فيديو' : mode === 'play' ? 'ألعاب' : 'الكل';
         let okCount = 0;
         let failCount = 0;
         const okNames = [];
         const failNames = [];
-        const maxRateLimitWaits = 2;
+        const maxRateLimitWaits = 5;
         let rateLimitWaits = 0;
+
+        // احفظ الطابور في الداتابيس (يكمل بعد ريستارت)
+        try {
+            saveActiveQueue(userId, {
+                token: state.token,
+                mode,
+                quests,
+                currentIndex: 0,
+                okCount: 0,
+                failCount: 0,
+                okNames: [],
+                failNames: [],
+                status: 'running',
+            });
+        } catch (e) {
+            console.error('[Queue] save failed:', e.message);
+        }
 
         for (let i = 0; i < quests.length; i++) {
             if (!state.isRunning) break;
@@ -791,7 +865,7 @@ async function handleQuestInteraction(client, interaction) {
                 isVip: true,
             });
 
-            // Rate limit / enrollment pressure → wait and retry same quest
+            // Rate limit → ينتظر لين ينفك ويكمل لحاله
             while (typeof ok === 'string' && ok.startsWith('RATE_LIMITED') && state.isRunning) {
                 rateLimitWaits++;
                 if (rateLimitWaits > maxRateLimitWaits) {
@@ -800,7 +874,7 @@ async function handleQuestInteraction(client, interaction) {
                     try {
                         await interaction.editReply({
                             content: [
-                                '⛔ **Rate limit كثير** — وقفنا الطابور بعد عدة محاولات',
+                                '⛔ **بلعت Rate Limit كثير** — وقفنا الطابور بعد عدة محاولات',
                                 `✅ ${okCount} · ❌ ${failCount}`,
                                 'جرب بعد كم دقيقة `/vip-quest`',
                             ].join('\n'),
@@ -812,11 +886,24 @@ async function handleQuestInteraction(client, interaction) {
                 }
                 const parts = ok.split(':');
                 const retrySec = Math.max(30, parseInt(parts[1], 10) || 120);
+                try {
+                    await interaction.editReply({
+                        content: [
+                            '⛔ **بلعت Rate Limit**',
+                            `⏳ بنتظر **${retrySec} ثانية** لين ينفك...`,
+                            `بعدين البوت يكمل لحاله على **${info.questName}**`,
+                            `✅ ${okCount} · ❌ ${failCount}`,
+                            '',
+                            '⏹️ Stop يلغي الانتظار والطابور',
+                        ].join('\n'),
+                        components: [buildControlButtons(true)],
+                    });
+                } catch { }
                 const cont = await waitEnrollmentBlock(interaction, state, retrySec, lang);
                 if (!cont) break;
                 try {
                     await interaction.editReply({
-                        content: `🔄 انفك الانتظار — نعيد **${info.questName}**...\n✅ ${okCount} · ❌ ${failCount}`,
+                        content: `🔄 انفك الـ Rate Limit — نكمل **${info.questName}**...\n✅ ${okCount} · ❌ ${failCount}`,
                         components: [buildControlButtons(true)],
                     });
                 } catch { }
@@ -854,6 +941,20 @@ async function handleQuestInteraction(client, interaction) {
                 failNames.push(info.questName);
             }
 
+            // حفظ التقدم في الداتابيس بعد كل مهمة
+            try {
+                updateActiveQueue(userId, {
+                    currentIndex: i + 1,
+                    okCount,
+                    failCount,
+                    okNames,
+                    failNames,
+                    status: state.isRunning ? 'running' : 'stopped',
+                });
+            } catch (e) {
+                console.error('[Queue] update failed:', e.message);
+            }
+
             if (!state.isRunning) break;
 
             if (i < quests.length - 1) {
@@ -863,8 +964,21 @@ async function handleQuestInteraction(client, interaction) {
             }
         }
 
+        const wasStopped = !state.isRunning;
         state.isRunning = false;
         state.queueMode = false;
+
+        // امسح الطابور من الداتابيس لما يخلص أو يتوقف + حرر البروكسي
+        try {
+            deleteActiveQueue(userId);
+        } catch (e) {
+            console.error('[Queue] delete failed:', e.message);
+        }
+        try {
+            releaseProxyFromUser(userId);
+        } catch (e) {
+            console.error('[Proxy] release failed:', e.message);
+        }
 
         const fmtList = (arr, limit = 8) => {
             if (!arr.length) return '—';
@@ -876,7 +990,9 @@ async function handleQuestInteraction(client, interaction) {
         try {
             await interaction.editReply({
                 content: [
-                    `${EMOJIES.success} **Auto All خلص** (${modeLabel})`,
+                    wasStopped
+                        ? `⏹️ **Auto All توقف** (${modeLabel})`
+                        : `${EMOJIES.success} **Auto All خلص** (${modeLabel})`,
                     `✅ نجح: **${okCount}**`,
                     okNames.length ? fmtList(okNames) : null,
                     `❌ فشل/تخطي: **${failCount}**`,
@@ -918,7 +1034,7 @@ async function handleQuestInteraction(client, interaction) {
             return interaction.reply({ content: t(lang, 'only_one_running'), ephemeral: true });
         }
 
-        // cooldown بين المهام اليدوية (120 ثانية)
+        // cooldown بين المهام اليدوية (180 ثانية)
         const manualCooldownSec = COOLDOWN_NORMAL;
         const sinceLast = Date.now() - (state.lastFinishedAt || 0);
         if (state.lastFinishedAt && sinceLast < manualCooldownSec * 1000) {
@@ -973,10 +1089,320 @@ async function handleQuestInteraction(client, interaction) {
 
         state.isRunning = false;
         state.lastFinishedAt = Date.now();
+        try { releaseProxyFromUser(userId); } catch { }
         return;
     }
 
     return false;
+}
+
+// ─── /my-quests ──────────────────────────────────────────────────────────────
+async function handleMyQuests(client, interaction) {
+    if (await requireStart(client, interaction)) return;
+    if (await requireStarter(client, interaction)) return;
+
+    const lang = getLanguage(interaction.user.id);
+    let token = interaction.options.getString('token');
+    if (!token) {
+        const row = getToken(interaction.user.id);
+        token = row && row.token;
+    }
+    if (!token) {
+        return interaction.reply({
+            content: '❌ حط التوكن مع الأمر:\n`/my-quests token:YOUR_TOKEN`\nأو احفظه أولاً عبر `/script`.',
+            ephemeral: true,
+        });
+    }
+
+    await interaction.deferReply({ ephemeral: true });
+
+    const verified = await verifyToken(token);
+    if (!verified.ok) {
+        return interaction.editReply({
+            content: '❌ التوكن غير صالح أو منتهي. تأكد منه وحاول مرة ثانية.',
+        });
+    }
+
+    const accountLabel = verified.user.display;
+    const result = await fetchActiveQuests(token);
+    if (!result.ok) {
+        return interaction.editReply({
+            content: `❌ فشل جلب المهام (status ${result.status}). جرب لاحقاً.`,
+        });
+    }
+
+    const quests = result.quests || [];
+    if (!quests.length) {
+        return interaction.editReply({
+            content: [
+                `🔑 **الحساب:** **${accountLabel}**`,
+                '📭 ما في مهام ناقصة حالياً على حسابك.',
+                result.excludedCount ? `🚫 مستبعد: ${result.excludedCount}` : null,
+            ].filter(Boolean).join('\n'),
+        });
+    }
+
+    const auto = [];
+    const manual = [];
+    for (const q of quests) {
+        const info = extractQuestInfo(q);
+        const line = `• **${info.questName}** — ⏱ **${info.minutes || '?'}m** · ${info.taskLabel || info.taskName || ''}`;
+        if (info.isManual) manual.push(line);
+        else auto.push(line);
+    }
+
+    const lines = [
+        `🔑 **الحساب:** **${accountLabel}**`,
+        `🎯 **المهام الناقصة: ${quests.length}**`,
+        result.excludedCount ? `🚫 مستبعد لهذا الحساب: ${result.excludedCount}` : null,
+        '',
+    ];
+    if (auto.length) {
+        lines.push(`✅ **أوتوماتيك (${auto.length}):**`);
+        lines.push(...auto.slice(0, 20));
+        if (auto.length > 20) lines.push(`… +${auto.length - 20}`);
+        lines.push('');
+    }
+    if (manual.length) {
+        lines.push(`✋ **يدوي (${manual.length}):**`);
+        lines.push(...manual.slice(0, 15));
+        if (manual.length > 15) lines.push(`… +${manual.length - 15}`);
+    }
+
+    // Discord message limit ~2000
+    let content = lines.filter(Boolean).join('\n');
+    if (content.length > 1900) content = content.slice(0, 1890) + '\n…';
+
+    return interaction.editReply({ content });
+}
+
+/**
+ * استكمال طوابير Auto All بعد إعادة تشغيل البوت
+ * التقدّم يُرسل بالخاص لأن رسالة التفاعل الأصلية تكون منتهية
+ */
+async function resumeRunningQueues(client) {
+    let queues = [];
+    try {
+        queues = getRunningQueues() || [];
+    } catch (e) {
+        console.error('[Queue] getRunningQueues failed:', e.message);
+        return;
+    }
+    if (!queues.length) {
+        console.log('[Queue] No running queues to resume.');
+        return;
+    }
+    console.log(`[Queue] Resuming ${queues.length} queue(s)...`);
+
+    for (const qrow of queues) {
+        const userId = String(qrow.user_id);
+        const token = qrow.token;
+        const quests = qrow.quests || [];
+        let startIndex = Math.max(0, Number(qrow.current_index) || 0);
+        let okCount = Number(qrow.ok_count) || 0;
+        let failCount = Number(qrow.fail_count) || 0;
+        let okNames = Array.isArray(qrow.okNames) ? [...qrow.okNames] : [];
+        let failNames = Array.isArray(qrow.failNames) ? [...qrow.failNames] : [];
+        const mode = qrow.mode || 'all';
+        const modeLabel = mode === 'video' ? 'فيديو' : mode === 'play' ? 'ألعاب' : 'الكل';
+
+        if (!token || !quests.length || startIndex >= quests.length) {
+            try { deleteActiveQueue(userId); } catch { }
+            continue;
+        }
+
+        let user;
+        try {
+            user = await client.users.fetch(userId);
+        } catch (e) {
+            console.error(`[Queue] Cannot fetch user ${userId}:`, e.message);
+            try { deleteActiveQueue(userId); } catch { }
+            continue;
+        }
+
+        // منع تشغيل مزدوج
+        const existing = userQuestState.get(userId);
+        if (existing && existing.isRunning) {
+            console.log(`[Queue] Skip resume for ${userId} — already running in memory`);
+            continue;
+        }
+
+        const state = {
+            token,
+            allQuests: quests,
+            isRunning: true,
+            queueMode: true,
+            isVipMode: true,
+            qId: null,
+            qName: null,
+            questConfig: null,
+            selectedQuest: null,
+            lastFinishedAt: 0,
+            resumed: true,
+        };
+        userQuestState.set(userId, state);
+
+        const fakeInteraction = {
+            user,
+            editReply: async () => {},
+            followUp: async () => {},
+            deferUpdate: async () => {},
+        };
+
+        try {
+            await user.send({
+                content: [
+                    '🔄 **البوت انعاد تشغيله** — نكمّل طابور Auto All من وين وقف.',
+                    `النوع: **${modeLabel}** · باقي من مهمة **${startIndex + 1}** / ${quests.length}`,
+                    `✅ ${okCount} · ❌ ${failCount}`,
+                    'التقدّم راح يجي بالخاص. عشان توقف: شغّل `/vip-quest` واضغط Stop (أو انتظر يخلص).',
+                ].join('\n'),
+            });
+        } catch (e) {
+            console.error(`[Queue] DM failed for ${userId}:`, e.message);
+            try { deleteActiveQueue(userId); } catch { }
+            state.isRunning = false;
+            continue;
+        }
+
+        // تشغيل باقي المهام بدون انتظار الـ interaction الأصلي
+        (async () => {
+            const cooldown = COOLDOWN_VIP;
+            let rateLimitWaits = 0;
+            const maxRateLimitWaits = 5;
+
+            for (let i = startIndex; i < quests.length; i++) {
+                if (!state.isRunning) break;
+                const q = quests[i];
+                if (!q || !q.id) continue;
+                const info = extractQuestInfo(q);
+                state.qId = q.id;
+                state.qName = info.questName;
+                state.questConfig = q.config || {};
+                state.selectedQuest = q;
+
+                try {
+                    await user.send({
+                        content: `⚡ Resume Auto All (**${modeLabel}**) [${i + 1}/${quests.length}]\n**${info.questName}** (${info.minutes || '?'}m)\n✅ ${okCount} · ❌ ${failCount}`,
+                    });
+                } catch { }
+
+                let ok = await solveQuest({
+                    interaction: fakeInteraction,
+                    userId,
+                    token,
+                    qId: q.id,
+                    qName: info.questName,
+                    questConfig: {
+                        ...(q.config || {}),
+                        traffic_metadata_raw: q.traffic_metadata_raw ?? (q.config && q.config.traffic_metadata_raw),
+                        traffic_metadata_sealed: q.traffic_metadata_sealed ?? (q.config && q.config.traffic_metadata_sealed),
+                        _questRoot: q,
+                    },
+                    speedMode: 'normal',
+                    sendClaimReminder: false,
+                    isVip: true,
+                });
+
+                while (typeof ok === 'string' && ok.startsWith('RATE_LIMITED') && state.isRunning) {
+                    rateLimitWaits++;
+                    if (rateLimitWaits > maxRateLimitWaits) {
+                        failCount++;
+                        failNames.push(`${info.questName} (rate limit)`);
+                        state.isRunning = false;
+                        break;
+                    }
+                    const parts = ok.split(':');
+                    const retrySec = Math.max(30, parseInt(parts[1], 10) || 120);
+                    try {
+                        await user.send({
+                            content: `⛔ بلعت Rate Limit — بنتظر **${retrySec}s** ثم نكمل **${info.questName}**`,
+                        });
+                    } catch { }
+                    const deadline = Date.now() + retrySec * 1000;
+                    while (state.isRunning && Date.now() < deadline) {
+                        await new Promise(r => setTimeout(r, 1000));
+                    }
+                    if (!state.isRunning) break;
+                    ok = await solveQuest({
+                        interaction: fakeInteraction,
+                        userId,
+                        token,
+                        qId: q.id,
+                        qName: info.questName,
+                        questConfig: {
+                            ...(q.config || {}),
+                            traffic_metadata_raw: q.traffic_metadata_raw ?? (q.config && q.config.traffic_metadata_raw),
+                            traffic_metadata_sealed: q.traffic_metadata_sealed ?? (q.config && q.config.traffic_metadata_sealed),
+                            _questRoot: q,
+                        },
+                        speedMode: 'normal',
+                        sendClaimReminder: false,
+                        isVip: true,
+                    });
+                }
+
+                if (!state.isRunning) break;
+
+                if (typeof ok === 'string' && ok.startsWith('RATE_LIMITED')) {
+                    failCount++;
+                    failNames.push(`${info.questName} (rate limit)`);
+                    break;
+                }
+
+                if (ok) {
+                    okCount++;
+                    okNames.push(info.questName);
+                } else {
+                    failCount++;
+                    failNames.push(info.questName);
+                }
+
+                try {
+                    updateActiveQueue(userId, {
+                        currentIndex: i + 1,
+                        okCount,
+                        failCount,
+                        okNames,
+                        failNames,
+                        status: state.isRunning ? 'running' : 'stopped',
+                    });
+                } catch { }
+
+                if (!state.isRunning) break;
+
+                if (i < quests.length - 1) {
+                    // cooldown بسيط بدون interaction
+                    const until = Date.now() + cooldown * 1000;
+                    while (state.isRunning && Date.now() < until) {
+                        await new Promise(r => setTimeout(r, 2000));
+                    }
+                }
+            }
+
+            state.isRunning = false;
+            state.queueMode = false;
+            try { deleteActiveQueue(userId); } catch { }
+            try { releaseProxyFromUser(userId); } catch { }
+
+            try {
+                await user.send({
+                    content: [
+                        `${EMOJIES.success} **انتهى استكمال Auto All** (${modeLabel})`,
+                        `✅ نجح: **${okCount}**`,
+                        okNames.length ? okNames.slice(0, 8).map(n => `• ${n}`).join('\n') : null,
+                        `❌ فشل: **${failCount}**`,
+                        failNames.length ? failNames.slice(0, 8).map(n => `• ${n}`).join('\n') : null,
+                    ].filter(Boolean).join('\n'),
+                });
+            } catch { }
+        })().catch(err => {
+            console.error(`[Queue] Resume error for ${userId}:`, err.message);
+            try { deleteActiveQueue(userId); } catch { }
+            const st = userQuestState.get(userId);
+            if (st) st.isRunning = false;
+        });
+    }
 }
 
 module.exports = {
@@ -1001,6 +1427,13 @@ module.exports = {
             .setDescription('Your stats / إحصائياتك')
             .setDMPermission(true),
         new SlashCommandBuilder()
+            .setName('my-quests')
+            .setDescription('Show your incomplete quests / عرض مهامك الناقصة')
+            .addStringOption(opt =>
+                opt.setName('token').setDescription('Your Discord User Token').setRequired(false)
+            )
+            .setDMPermission(true),
+        new SlashCommandBuilder()
             .setName('quest-room')
             .setDescription('Set channel for new quest posts (Starter)')
             .addChannelOption(opt =>
@@ -1012,8 +1445,10 @@ module.exports = {
     handleVipQuest,
     handleClaim,
     handleStats,
+    handleMyQuests,
     handleQuestRoom,
     handleQuestInteraction,
+    resumeRunningQueues,
     userQuestState,
     COOLDOWN_NORMAL,
     COOLDOWN_VIP,

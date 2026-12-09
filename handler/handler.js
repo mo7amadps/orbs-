@@ -13,24 +13,106 @@
 // handler.js - Quest execution engine
 
 const fetch = require('node-fetch');
+const { HttpsProxyAgent } = require('https-proxy-agent');
 const { getHeaders } = require('../utils/headers');
 const { EMOJIES } = require('../utils/emojis');
 const {
     incrementQuestStats, getQuietMode, getLanguage,
     shouldSendClaimReminder, markClaimReminderSent,
+    assignProxyToUser, releaseProxyFromUser, proxyToUrl, getUserProxyAssignment,
 } = require('../database/db');
 const { t } = require('../utils/i18n');
 const { isManualTaskName, getManualRequirement } = require('../utils/questCard');
 
 const CLAIM_REMINDER_MS = 3 * 60 * 1000; // 3 دقائق
 
+/** agent cache per proxy URL */
+const agentCache = new Map();
+/** proxy per token أثناء التشغيل (آمن مع تزامن أكثر من مهمة) */
+const tokenProxyMap = new Map(); // tokenKey -> proxyUrl
+
+function getProxyAgent(proxyUrl) {
+    if (!proxyUrl) return null;
+    if (agentCache.has(proxyUrl)) return agentCache.get(proxyUrl);
+    try {
+        const agent = new HttpsProxyAgent(proxyUrl);
+        agentCache.set(proxyUrl, agent);
+        return agent;
+    } catch (e) {
+        console.error('[Proxy] agent create failed:', e.message);
+        return null;
+    }
+}
+
+/** Resolve proxy URL for a Discord user (assign if needed) */
+function resolveUserProxyUrl(userId) {
+    try {
+        let row = getUserProxyAssignment(userId);
+        if (!row) row = assignProxyToUser(userId);
+        return proxyToUrl(row);
+    } catch (e) {
+        console.error('[Proxy] resolve failed:', e.message);
+        return null;
+    }
+}
+
 // Map: `${userId}_${qId}` => { cancelled: bool }
 const runningTasks = new Map();
 
-// Global run slots — VIP waits ahead of Normal when busy
-const MAX_CONCURRENT = 3;
+// ─── Rate-limit safe concurrency (Discord tightened quest routes in 2026) ───
+// أقل تزامن = أقل 429. مهمة واحدة لكل حساب، ومهمتين كحد أقصى على السيرفر كله.
+const MAX_CONCURRENT = 2;
 let activeRuns = 0;
-const slotWaiters = []; // { priority, resolve } priority 1=VIP 0=normal
+const slotWaiters = []; // { priority, resolve }
+
+// طابور طلبات عالمي — يمنع burst من عدة حسابات على نفس الـ IP (Railway)
+const MIN_GAP_MS = 900; // أقل فاصل بين أي طلبين quest API
+let lastApiCallAt = 0;
+let apiChain = Promise.resolve();
+
+// بعد أي 429 على توكن: هدوء إجباري لهذا التوكن
+const tokenCooldownUntil = new Map(); // tokenHash -> timestamp
+
+function tokenKey(token) {
+    if (!token || typeof token !== 'string') return 'unknown';
+    return token.slice(0, 12) + token.slice(-6);
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function jitter(ms, pct = 0.25) {
+    const j = ms * pct * (Math.random() * 2 - 1);
+    return Math.max(200, Math.floor(ms + j));
+}
+
+async function waitTokenCooldown(token) {
+    const key = tokenKey(token);
+    const until = tokenCooldownUntil.get(key) || 0;
+    const wait = until - Date.now();
+    if (wait > 0) await sleep(wait);
+}
+
+function setTokenCooldown(token, sec) {
+    const key = tokenKey(token);
+    const until = Date.now() + Math.min(Math.max(sec, 5), 180) * 1000;
+    const prev = tokenCooldownUntil.get(key) || 0;
+    if (until > prev) tokenCooldownUntil.set(key, until);
+}
+
+/** كل طلبات الـ quest API تمر من هنا — spacing + cooldown + retry */
+function enqueueApi(fn) {
+    const run = apiChain.then(async () => {
+        const gap = MIN_GAP_MS - (Date.now() - lastApiCallAt);
+        if (gap > 0) await sleep(gap);
+        lastApiCallAt = Date.now();
+        return fn();
+    });
+    // لا تكسّر السلسلة لو فشل طلب
+    apiChain = run.catch(() => {});
+    return run;
+}
 
 function acquireRunSlot(isVip) {
     return new Promise((resolve) => {
@@ -86,7 +168,6 @@ function detectTaskName(tasks) {
     const TASK_PRIORITY = [
         'WATCH_VIDEO',
         'WATCH_VIDEO_ON_MOBILE',
-        'PLAY_ON_DESKTOP_V2',
         'PLAY_ON_DESKTOP',
         'STREAM_ON_DESKTOP',
         'PLAY_ACTIVITY',
@@ -97,53 +178,11 @@ function detectTaskName(tasks) {
 }
 
 function isPlayTask(taskName) {
-    return typeof taskName === 'string' && (
-        taskName === 'PLAY_ON_DESKTOP' ||
-        taskName === 'PLAY_ON_DESKTOP_V2' ||
-        taskName.startsWith('PLAY_ON_')
-    );
+    return typeof taskName === 'string' && (taskName === 'PLAY_ON_DESKTOP' || taskName.startsWith('PLAY_ON_'));
 }
 
 function isStreamTask(taskName) {
     return taskName === 'STREAM_ON_DESKTOP' || (typeof taskName === 'string' && taskName.startsWith('STREAM_'));
-}
-
-/**
- * Extract progress seconds from heartbeat/video response.
- * Discord returns progress keyed by the exact task name (e.g. PLAY_ON_DESKTOP_V2).
- * Prefer the known taskName, then common aliases, then any numeric value.
- */
-function extractProgressValue(prog, taskName, fallback = 0) {
-    if (!prog || typeof prog !== 'object') return fallback;
-
-    // 1) Exact task name
-    if (taskName && prog[taskName] && typeof prog[taskName].value === 'number') {
-        return prog[taskName].value;
-    }
-
-    // 2) Common play / stream / activity keys (order matters)
-    const aliases = [
-        'PLAY_ON_DESKTOP_V2',
-        'PLAY_ON_DESKTOP',
-        'PLAY_ON_XBOX',
-        'PLAY_ON_PLAYSTATION',
-        'STREAM_ON_DESKTOP',
-        'PLAY_ACTIVITY',
-        'WATCH_VIDEO',
-        'WATCH_VIDEO_ON_MOBILE',
-    ];
-    for (const key of aliases) {
-        if (prog[key] && typeof prog[key].value === 'number') {
-            return prog[key].value;
-        }
-    }
-
-    // 3) Any entry that has a numeric .value
-    for (const p of Object.values(prog)) {
-        if (p && typeof p.value === 'number') return p.value;
-    }
-
-    return fallback;
 }
 
 /**
@@ -173,8 +212,8 @@ function getApplicationId(questConfig, taskName = null) {
     if (taskName && tasks[taskName]) candidates.push(tasks[taskName]);
     // Otherwise scan all tasks (priority order helps)
     const priority = [
-        'PLAY_ON_DESKTOP_V2',
         'PLAY_ON_DESKTOP',
+        'PLAY_ON_DESKTOP_V2',
         'PLAY_ON_XBOX',
         'PLAY_ON_PLAYSTATION',
         'STREAM_ON_DESKTOP',
@@ -276,23 +315,72 @@ async function safeEdit(dmMessage, payload) {
     }
 }
 
-// Sleep helper
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-/** Fetch with simple retry on network / 429 / 5xx */
-async function fetchWithRetry(url, options, { retries = 3, baseDelay = 2000 } = {}) {
+/**
+ * Fetch آمن ضد Rate Limit:
+ * - طابور عالمي (spacing)
+ * - cooldown لكل توكن بعد 429
+ * - يحترم retry_after + X-RateLimit-Scope
+ * - retries قليلة عشان ما نضاعف الـ 429 (كل 429 يحسب invalid request)
+ */
+async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000, maxWait = 120, token = null, proxyUrl = null } = {}) {
     let lastErr = null;
+    const authToken = token || (options.headers && (options.headers.Authorization || options.headers.authorization)) || null;
+    let effectiveProxy = proxyUrl;
+    if (!effectiveProxy && authToken) {
+        effectiveProxy = tokenProxyMap.get(tokenKey(authToken)) || null;
+    }
+    const agent = getProxyAgent(effectiveProxy);
+    const opts = agent ? { ...options, agent } : options;
+
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
-            const resp = await fetch(url, options);
-            if (resp.status === 429 || resp.status >= 500) {
-                const wait = baseDelay * Math.pow(2, attempt);
+            if (authToken) await waitTokenCooldown(authToken);
+
+            const resp = await enqueueApi(() => fetch(url, opts));
+
+            if (resp.status === 429) {
+                let waitSec = 15 * Math.pow(2, attempt);
+                let isGlobal = false;
+                try {
+                    const body = await resp.clone().json().catch(() => null);
+                    if (body) {
+                        if (body.retry_after != null) waitSec = Number(body.retry_after);
+                        if (body.global === true) isGlobal = true;
+                    }
+                } catch { }
+                const headerRetry = resp.headers.get('retry-after');
+                if (headerRetry) {
+                    const p = Number(headerRetry);
+                    if (!Number.isNaN(p) && p > 0) waitSec = p;
+                }
+                const scope = (resp.headers.get('x-ratelimit-scope') || '').toLowerCase();
+                if (scope === 'global') isGlobal = true;
+
+                // + jitter وهامش أمان — ما نرجع مباشرة على الحد
+                waitSec = Math.min(Math.max(waitSec * 1.15 + Math.random() * 2, 5), maxWait);
+
+                if (authToken) setTokenCooldown(authToken, waitSec);
+                // global → هدوء لكل التوكنات شوي
+                if (isGlobal) {
+                    for (const [k] of tokenCooldownUntil) {
+                        const u = Date.now() + waitSec * 1000;
+                        if ((tokenCooldownUntil.get(k) || 0) < u) tokenCooldownUntil.set(k, u);
+                    }
+                }
+
+                console.warn(`[API] 429 ${isGlobal ? 'GLOBAL' : scope || 'user'} wait ${waitSec.toFixed(1)}s · ${url.slice(-40)}`);
+                await sleep(waitSec * 1000);
+                lastErr = new Error(`HTTP 429 (waited ${waitSec.toFixed(1)}s)`);
+                continue;
+            }
+
+            if (resp.status >= 500) {
+                const wait = Math.min(baseDelay * Math.pow(2, attempt), maxWait * 1000);
                 await sleep(wait);
                 lastErr = new Error(`HTTP ${resp.status}`);
                 continue;
             }
+
             return resp;
         } catch (err) {
             lastErr = err;
@@ -317,7 +405,8 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
     let secondsDone = 0;
     const progressLines = [];
     let completed = false;
-    const interval = 15000;
+    // أبطأ = أقل Rate Limit (كان 15s — صار ~22-28s مع jitter)
+    const interval = jitter(25000, 0.2);
     const color = TASK_COLORS.WATCH_VIDEO;
 
     if (!quiet) {
@@ -349,17 +438,32 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
             resp = await fetchWithRetry(`https://discord.com/api/v9/quests/${qId}/video-progress`, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({ timestamp }),
-            }, { retries: 2, baseDelay: 2500 });
+                body: JSON.stringify({ timestamp: Math.floor(timestamp) }),
+            }, { retries: 2, baseDelay: 3000, maxWait: 90 });
         } catch (err) {
-            progressLines.push(`[ERROR] Network error: ${err.message.slice(0, 80)}`);
-            await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
-            return false;
+            // بعد retries فشل — ننتظر ونكمل الحلقة بدل ما نقتل المهمة
+            progressLines.push(`[WAIT] ${err.message.slice(0, 60)}`);
+            if (!quiet) await safeEdit(dmMessage, buildProgressComponents(qName, progressLines, { color, showStop: true }));
+            await sleep(jitter(20000, 0.2));
+            continue;
+        }
+
+        if (resp.status === 429) {
+            progressLines.push('[RATE LIMIT] waiting then continue...');
+            if (!quiet) await safeEdit(dmMessage, buildProgressComponents(qName, progressLines, { color, showStop: true }));
+            await sleep(jitter(25000, 0.2));
+            continue;
         }
 
         if (resp.status !== 200) {
-            const errText = await resp.text();
-            progressLines.push(`[ERROR] API returned ${resp.status}: ${errText.slice(0, 100)}`);
+            const errText = await resp.text().catch(() => '');
+            // أخطاء مؤقتة — لا تقتل المهمة
+            if (resp.status >= 500) {
+                progressLines.push(`[TEMP] API ${resp.status}`);
+                await sleep(jitter(15000, 0.2));
+                continue;
+            }
+            progressLines.push(`[ERROR] API ${resp.status}: ${errText.slice(0, 80)}`);
             await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
             return false;
         }
@@ -420,7 +524,8 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
         return false;
     }
 
-    const interval = speedMode === 'fast' ? 45000 : 60000;
+    // Play: heartbeat أبطأ عشان ما نبلع 429 (كان 45/60)
+    const interval = jitter(speedMode === 'fast' ? 55000 : 70000, 0.15);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
@@ -474,12 +579,16 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
 
         const data = await resp.json();
         const prog = data?.progress || {};
-        secondsDone = extractProgressValue(prog, taskName, secondsDone);
+        secondsDone = prog.PLAY_ON_DESKTOP?.value
+            ?? prog.PLAY_ON_XBOX?.value
+            ?? prog.PLAY_ON_PLAYSTATION?.value
+            ?? Object.values(prog).find(p => p && typeof p.value === 'number')?.value
+            ?? secondsDone
+            ?? 0;
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                const keys = Object.keys(prog || {}).join(',') || 'none';
-                progressLines.push(`[STUCK] progress frozen (keys: ${keys}, task: ${taskName || '?'}) — stop`);
+                progressLines.push('[STUCK] progress frozen — stop');
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
@@ -524,7 +633,8 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
 // ─── Activity Quest ────────────────────────────────────────────────────────────
 async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
-    const interval = speedMode === 'fast' ? 20000 : 30000;
+    // Stream: أبطأ
+    const interval = jitter(speedMode === 'fast' ? 35000 : 45000, 0.15);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
@@ -578,13 +688,16 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
 
         const data = await resp.json();
         const prog = data?.progress || {};
-        secondsDone = extractProgressValue(prog, 'STREAM_ON_DESKTOP', secondsDone);
+        secondsDone = prog.STREAM_ON_DESKTOP?.value
+            ?? prog.PLAY_ACTIVITY?.value
+            ?? Object.values(prog).find(p => p && typeof p.value === 'number')?.value
+            ?? secondsDone
+            ?? 0;
 
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                const keys = Object.keys(prog || {}).join(',') || 'none';
-                progressLines.push(`[STUCK] progress frozen (keys: ${keys}) — stop`);
+                progressLines.push('[STUCK] progress frozen — stop');
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
@@ -628,7 +741,8 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
 
 async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
-    const interval = speedMode === 'fast' ? 20000 : 30000;
+    // Stream: أبطأ
+    const interval = jitter(speedMode === 'fast' ? 35000 : 45000, 0.15);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
@@ -681,13 +795,11 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
         }
 
         const data = await resp.json();
-        const prog = data?.progress || {};
-        secondsDone = extractProgressValue(prog, 'PLAY_ACTIVITY', secondsDone);
+        secondsDone = data?.progress?.PLAY_ACTIVITY?.value || secondsDone || 0;
         if (secondsDone <= lastProgress) {
             stuckBeats++;
             if (stuckBeats >= 8) {
-                const keys = Object.keys(prog || {}).join(',') || 'none';
-                progressLines.push(`[STUCK] progress frozen (keys: ${keys}) — stop`);
+                progressLines.push('[STUCK] progress frozen — stop');
                 await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
                 return false;
             }
@@ -730,7 +842,7 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
 }
 
 // ─── Core quest runner ────────────────────────────────────────────────────────
-async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false }) {
+async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false, proxyUrl = null }) {
     const taskConfig = questConfig.task_config || questConfig.task_config_v2 || questConfig.taskConfigV2 || questConfig.taskConfig || {};
     const tasks = taskConfig.tasks || {};
 
@@ -764,7 +876,7 @@ async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode
         return false;
     }
 
-    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet };
+    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet, proxyUrl };
     if (taskName.startsWith('WATCH')) {
         return handleVideoQuest(common);
     } else if (isPlayTask(taskName) || taskName === 'PLAY_ON_DESKTOP') {
@@ -801,12 +913,27 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
     const lang = getLanguage(userId) || 'en';
     const quiet = getQuietMode(userId);
 
+    // توزيع بروكسي: مكان فاضي أولاً، وإلا أقل تحميل
+    const proxyUrl = resolveUserProxyUrl(userId);
+    if (proxyUrl && token) {
+        tokenProxyMap.set(tokenKey(token), proxyUrl);
+    }
+    if (proxyUrl) {
+        const assigned = getUserProxyAssignment(userId);
+        console.log(`[Proxy] user=${userId} → ${assigned ? `${assigned.host}:${assigned.port} (${assigned.label || ''})` : proxyUrl}`);
+    }
+
     await acquireRunSlot(!!isVip);
     try {
         let dmMessage;
         try {
             const dmChannel = await interaction.user.createDM();
-            dmMessage = await dmChannel.send(buildProgressComponents(qName, [t(lang, 'quest_enrolling') || 'Enrolling...']));
+            const enrollLines = [t(lang, 'quest_enrolling') || 'Enrolling...'];
+            if (proxyUrl) {
+                const a = getUserProxyAssignment(userId);
+                if (a) enrollLines.push(`🌐 Proxy: ${a.label || a.host}`);
+            }
+            dmMessage = await dmChannel.send(buildProgressComponents(qName, enrollLines));
         } catch {
             try {
                 await interaction.followUp({
@@ -836,41 +963,65 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             if (root.traffic_metadata_sealed != null) enrollBody.traffic_metadata_sealed = root.traffic_metadata_sealed;
         }
 
-        let enrollResp;
+        // Enroll عبر الطابور الآمن — retries قليلة عشان ما نضاعف الـ 429
+        let enrollResp = null;
+        let rateLimited = false;
+        let retryAfterSec = 60;
+
         try {
-            enrollResp = await fetch(`https://discord.com/api/v9/quests/${qId}/enroll`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(enrollBody),
-            });
+            enrollResp = await fetchWithRetry(
+                `https://discord.com/api/v9/quests/${qId}/enroll`,
+                { method: 'POST', headers, body: JSON.stringify(enrollBody) },
+                { retries: 2, baseDelay: 4000, maxWait: 150, token, proxyUrl }
+            );
         } catch (err) {
-            await safeEdit(dmMessage, buildProgressComponents(qName, [`${EMOJIES.error} Network error during enroll`]));
+            const msg = err.message || '';
+            if (/429/i.test(msg)) {
+                const m = msg.match(/(\d+(?:\.\d+)?)\s*s/i);
+                retryAfterSec = m ? Math.ceil(Number(m[1])) : 60;
+                await safeEdit(dmMessage, buildProgressComponents(qName, [
+                    `⛔ بلعت Rate Limit`,
+                    `⏳ بنتظر ~${retryAfterSec}s لين ينفك...`,
+                    `بعدين البوت يكمل لحاله`,
+                ]));
+                return `RATE_LIMITED:${retryAfterSec}`;
+            }
+            await safeEdit(dmMessage, buildProgressComponents(qName, [
+                `${EMOJIES.error} Network error during enroll: ${msg.slice(0, 80)}`,
+            ]));
             return false;
         }
 
-        if (![200, 204].includes(enrollResp.status)) {
-            const errText = await enrollResp.text().catch(() => '');
-            let tip = errText.slice(0, 120);
-            let rateLimited = false;
-            let retryAfterSec = 60;
-            if (enrollResp.status === 404 || /unknown quest/i.test(errText)) {
-                tip = t(lang, 'enroll_unknown') || 'Unknown quest — Discord rejected enrollment.';
-            } else if (enrollResp.status === 403) {
-                tip = t(lang, 'enroll_forbidden') || 'Forbidden (403) — region/age or enrollment blocked.';
-            } else if (enrollResp.status === 429 || /rate limited/i.test(errText)) {
+        if (!enrollResp || ![200, 204].includes(enrollResp.status)) {
+            const errText = enrollResp ? await enrollResp.text().catch(() => '') : '';
+            if (enrollResp && (enrollResp.status === 404 || /unknown quest/i.test(errText))) {
+                await safeEdit(dmMessage, buildProgressComponents(qName, [
+                    `${EMOJIES.error} ${t(lang, 'enroll_unknown') || 'Unknown quest — Discord rejected enrollment.'}`,
+                ]));
+                return false;
+            }
+            if (enrollResp && enrollResp.status === 403) {
+                await safeEdit(dmMessage, buildProgressComponents(qName, [
+                    `${EMOJIES.error} ${t(lang, 'enroll_forbidden') || 'Forbidden (403) — region/age or enrollment blocked.'}`,
+                ]));
+                return false;
+            }
+            if (enrollResp && enrollResp.status === 429) {
                 rateLimited = true;
                 try {
                     const j = JSON.parse(errText);
                     if (j.retry_after) retryAfterSec = Math.ceil(Number(j.retry_after));
                 } catch { }
-                tip = (t(lang, 'rate_limited') || 'Discord rate limit. Stopped. Wait {sec}s then try again.')
-                    .replace('{sec}', String(retryAfterSec));
+                await safeEdit(dmMessage, buildProgressComponents(qName, [
+                    `⛔ بلعت Rate Limit`,
+                    `⏳ بنتظر ~${retryAfterSec}s ثم نكمل لحاله`,
+                ]));
+                return `RATE_LIMITED:${retryAfterSec}`;
             }
-            await safeEdit(dmMessage, buildProgressComponents(
-                rateLimited ? (t(lang, 'rate_limited_title') || 'Rate limited') : qName,
-                [`${EMOJIES.error} ${tip}`],
-            ));
-            return rateLimited ? `RATE_LIMITED:${retryAfterSec}` : false;
+            await safeEdit(dmMessage, buildProgressComponents(qName, [
+                `${EMOJIES.error} Enroll failed (${enrollResp ? enrollResp.status : '?'}) ${errText.slice(0, 80)}`,
+            ]));
+            return false;
         }
 
         const key = `${userId}_${qId}`;
@@ -878,7 +1029,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
         runningTasks.set(key, ctrl);
 
         try {
-            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet });
+            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet, proxyUrl });
             if (completed) {
                 try { incrementQuestStats(userId, qName); } catch { }
                 if (sendClaimReminder && !quiet && shouldSendClaimReminder(userId)) {
@@ -900,6 +1051,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             runningTasks.delete(key);
         }
     } finally {
+        if (token) tokenProxyMap.delete(tokenKey(token));
         releaseRunSlot();
     }
 }
@@ -913,21 +1065,39 @@ async function autoSolveQuest({ user, token, qId, qName, questConfig, speedMode 
     // VIP Auto: always quiet progress (reminder-only mode)
     const quiet = true;
 
-    let enrollResp;
+    const enrollBody = {
+        location: 11,
+        is_targeted: false,
+        metadata_raw: null,
+        metadata_sealed: null,
+    };
+    if (questConfig && questConfig.traffic_metadata_raw != null) {
+        enrollBody.traffic_metadata_raw = questConfig.traffic_metadata_raw;
+    }
+    if (questConfig && questConfig.traffic_metadata_sealed != null) {
+        enrollBody.traffic_metadata_sealed = questConfig.traffic_metadata_sealed;
+    }
+    if (questConfig && questConfig._questRoot) {
+        const root = questConfig._questRoot;
+        if (root.traffic_metadata_raw != null) enrollBody.traffic_metadata_raw = root.traffic_metadata_raw;
+        if (root.traffic_metadata_sealed != null) enrollBody.traffic_metadata_sealed = root.traffic_metadata_sealed;
+    }
+
+    let enrollResp = null;
     try {
-        enrollResp = await fetch(`https://discord.com/api/v9/quests/${qId}/enroll`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ location: 11 }),
-        });
+        enrollResp = await fetchWithRetry(
+            `https://discord.com/api/v9/quests/${qId}/enroll`,
+            { method: 'POST', headers, body: JSON.stringify(enrollBody) },
+            { retries: 2, baseDelay: 4000, maxWait: 120, token }
+        );
     } catch (err) {
-        console.error(`[AutoSolve] Network error during enroll for quest ${qId}: ${err.message}`);
+        console.error(`[AutoSolve] Enroll failed for ${qId}: ${err.message}`);
         return false;
     }
 
-    if (![200, 204].includes(enrollResp.status)) {
-        const errText = await enrollResp.text().catch(() => '');
-        console.error(`[AutoSolve] Enroll failed (${enrollResp.status}) for quest ${qId}: ${errText.slice(0, 120)}`);
+    if (!enrollResp || ![200, 204].includes(enrollResp.status)) {
+        const errText = enrollResp ? await enrollResp.text().catch(() => '') : '';
+        console.error(`[AutoSolve] Enroll status ${enrollResp ? enrollResp.status : '?'} for ${qId}: ${errText.slice(0, 100)}`);
         return false;
     }
 

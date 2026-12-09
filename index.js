@@ -91,6 +91,12 @@ client.once('clientReady', async () => {
     console.log(`[Bot] Logged in. Bot ID: ${client.user.id}`);
     await registerCommands();
     notifierModule.startNotifierLoops(client);
+    // استكمال طوابير Auto All بعد إعادة التشغيل
+    try {
+        await questModule.resumeRunningQueues(client);
+    } catch (err) {
+        console.error(`[Bot] resumeRunningQueues failed: ${err.message}`);
+    }
 });
 
 client.on('interactionCreate', async (interaction) => {
@@ -108,6 +114,8 @@ client.on('interactionCreate', async (interaction) => {
                 // /claim temporarily disabled
                 case 'stats':
                     return await questModule.handleStats(client, interaction);
+                case 'my-quests':
+                    return await questModule.handleMyQuests(client, interaction);
                 // /help removed
                 case 'quest-room':
                     return await questModule.handleQuestRoom(client, interaction);
