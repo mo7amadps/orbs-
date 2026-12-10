@@ -349,7 +349,17 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
             if (verified.status === 401 || verified.status === 403) {
                 setTokenValid(interaction.user.id, false);
                 return interaction.editReply({
-                    content: `❌ **التوكن منتهي / غير صالح**\nجدّده من \`/script\` بعدين أعد الأمر.`,
+                    content: [
+                        '❌ **التوكن منتهي أو ديسكورد غيّره**',
+                        'ديسكورد أحياناً يبطل التوكن بعد نشاط غريب (بروكسي / IP مختلف / أتمتة).',
+                        '',
+                        '**الحل:**',
+                        '1. افتح ديسكورد من المتصفح وسجّل دخولك من جديد',
+                        '2. جيب **توكن جديد** من `/script`',
+                        '3. الصقه مع `/quest` أو `/vip-quest`',
+                        '',
+                        '⚠️ التوكن القديم ما عاد يشتغل — لازم توكن جديد كل مرة يتعطّل.',
+                    ].join('\n'),
                 });
             }
             return interaction.editReply({
@@ -361,10 +371,13 @@ async function handleQuestDM(interaction, token, lang, isVipMode) {
         // 2) المهام من /quests/@me بنفس التوكن فقط (ما نستخدم توكن أي شخص ثاني)
         const result = await fetchActiveQuests(token);
         if (!result.ok) {
-            if (result.status === 401) {
+            if (result.status === 401 || result.status === 403) {
                 setTokenValid(interaction.user.id, false);
                 return interaction.editReply({
-                    content: `❌ **التوكن منتهي / غير صالح**\nجدّده من \`/script\` بعدين أعد الأمر.`,
+                    content: [
+                        '❌ **التوكن منتهي أو ديسكورد غيّره**',
+                        'جيب توكن **جديد** من `/script` بعد ما تسجّل دخولك من المتصفح، بعدين أعد الأمر.',
+                    ].join('\n'),
                 });
             }
             return interaction.editReply({ content: t(lang, 'error') + ` API ${result.status}` });

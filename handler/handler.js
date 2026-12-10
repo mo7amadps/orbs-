@@ -44,8 +44,15 @@ function getProxyAgent(proxyUrl) {
     }
 }
 
-/** Resolve proxy URL for a Discord user (assign if needed) */
+/** Proxy off by default — free datacenter proxies often invalidate Discord user tokens */
+function isProxyEnabled() {
+    const v = String(process.env.PROXY_ENABLED || '').trim().toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+/** Resolve proxy URL for a Discord user (assign if needed). Returns null if proxies disabled. */
 function resolveUserProxyUrl(userId) {
+    if (!isProxyEnabled()) return null;
     try {
         let row = getUserProxyAssignment(userId);
         if (!row) row = assignProxyToUser(userId);
@@ -997,6 +1004,13 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             if (enrollResp && (enrollResp.status === 404 || /unknown quest/i.test(errText))) {
                 await safeEdit(dmMessage, buildProgressComponents(qName, [
                     `${EMOJIES.error} ${t(lang, 'enroll_unknown') || 'Unknown quest — Discord rejected enrollment.'}`,
+                ]));
+                return false;
+            }
+            if (enrollResp && enrollResp.status === 401) {
+                await safeEdit(dmMessage, buildProgressComponents(qName, [
+                    `${EMOJIES.error} التوكن انرفض (401) — ديسكورد غالباً غيّره أو أبطله.`,
+                    'سجّل دخول من المتصفح وجيب توكن جديد من `/script`.',
                 ]));
                 return false;
             }
