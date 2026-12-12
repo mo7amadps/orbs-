@@ -67,13 +67,13 @@ function resolveUserProxyUrl(userId) {
 const runningTasks = new Map();
 
 // ─── Rate-limit safe concurrency (Discord tightened quest routes in 2026) ───
-// أقل تزامن = أقل 429. مهمة واحدة لكل حساب، ومهمتين كحد أقصى على السيرفر كله.
-const MAX_CONCURRENT = 2;
+// مهمة واحدة فقط على مستوى السيرفر — أقل 429 بعد عدة مهام متتالية
+const MAX_CONCURRENT = 1;
 let activeRuns = 0;
 const slotWaiters = []; // { priority, resolve }
 
 // طابور طلبات عالمي — يمنع burst من عدة حسابات على نفس الـ IP (Railway)
-const MIN_GAP_MS = 900; // أقل فاصل بين أي طلبين quest API
+const MIN_GAP_MS = 3000; // فاصل 3 ثواني بين أي طلبين quest API
 let lastApiCallAt = 0;
 let apiChain = Promise.resolve();
 
@@ -103,7 +103,8 @@ async function waitTokenCooldown(token) {
 
 function setTokenCooldown(token, sec) {
     const key = tokenKey(token);
-    const until = Date.now() + Math.min(Math.max(sec, 5), 180) * 1000;
+    // يسمح بهدوء أطول بعد 429 (حتى 10 دقائق)
+    const until = Date.now() + Math.min(Math.max(sec, 5), 600) * 1000;
     const prev = tokenCooldownUntil.get(key) || 0;
     if (until > prev) tokenCooldownUntil.set(key, until);
 }
@@ -363,10 +364,10 @@ async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000
                 const scope = (resp.headers.get('x-ratelimit-scope') || '').toLowerCase();
                 if (scope === 'global') isGlobal = true;
 
-                // + jitter وهامش أمان — ما نرجع مباشرة على الحد
-                waitSec = Math.min(Math.max(waitSec * 1.15 + Math.random() * 2, 5), maxWait);
+                // هامش أمان أكبر — ما نرجع مباشرة على الحد
+                waitSec = Math.min(Math.max(waitSec * 1.35 + Math.random() * 5, 8), maxWait);
 
-                if (authToken) setTokenCooldown(authToken, waitSec);
+                if (authToken) setTokenCooldown(authToken, waitSec + 15);
                 // global → هدوء لكل التوكنات شوي
                 if (isGlobal) {
                     for (const [k] of tokenCooldownUntil) {
@@ -412,8 +413,8 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
     let secondsDone = 0;
     const progressLines = [];
     let completed = false;
-    // أبطأ = أقل Rate Limit (كان 15s — صار ~22-28s مع jitter)
-    const interval = jitter(25000, 0.2);
+    // أبطأ = أقل Rate Limit (~35-45s بين كل video-progress)
+    const interval = jitter(40000, 0.15);
     const color = TASK_COLORS.WATCH_VIDEO;
 
     if (!quiet) {
@@ -531,8 +532,8 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
         return false;
     }
 
-    // Play: heartbeat أبطأ عشان ما نبلع 429 (كان 45/60)
-    const interval = jitter(speedMode === 'fast' ? 55000 : 70000, 0.15);
+    // Play: heartbeat أبطأ عشان ما نبلع 429
+    const interval = jitter(speedMode === 'fast' ? 75000 : 90000, 0.12);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
@@ -641,7 +642,7 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
 async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
     // Stream: أبطأ
-    const interval = jitter(speedMode === 'fast' ? 35000 : 45000, 0.15);
+    const interval = jitter(speedMode === 'fast' ? 50000 : 60000, 0.12);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
@@ -749,7 +750,7 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
 async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
     // Stream: أبطأ
-    const interval = jitter(speedMode === 'fast' ? 35000 : 45000, 0.15);
+    const interval = jitter(speedMode === 'fast' ? 50000 : 60000, 0.12);
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;

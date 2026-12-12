@@ -33,9 +33,9 @@ const { config } = require('../utils/config');
 
 const userQuestState = new Map();
 
-// كولداون أطول = أقل ضغط على ديسكورد وأقل Rate Limit
-const COOLDOWN_NORMAL = 180; // 3 دقائق بين المهام اليدوية
-const COOLDOWN_VIP = 300;    // 5 دقائق بين مهام Auto All
+// كولداون أطول = أقل ضغط على ديسكورد وأقل Rate Limit بعد 3 مهام
+const COOLDOWN_NORMAL = 360; // 6 دقائق بين المهام اليدوية
+const COOLDOWN_VIP = 420;    // 7 دقائق بين مهام Auto All
 
 /** Estimate total Auto All time: sum of quest minutes + cooldowns between them */
 function estimateQueueTime(quests, cooldownSec) {
@@ -898,7 +898,8 @@ async function handleQuestInteraction(client, interaction) {
                     break;
                 }
                 const parts = ok.split(':');
-                const retrySec = Math.max(30, parseInt(parts[1], 10) || 120);
+                // انتظار أطول من اللي ديسكورد يطلبه + حد أدنى 2 دقيقة
+                const retrySec = Math.max(120, Math.ceil((parseInt(parts[1], 10) || 120) * 1.5));
                 try {
                     await interaction.editReply({
                         content: [
@@ -972,7 +973,25 @@ async function handleQuestInteraction(client, interaction) {
 
             if (i < quests.length - 1) {
                 const nextInfo = extractQuestInfo(quests[i + 1]);
-                const cont = await waitQuestCooldown(interaction, state, nextInfo.questName, cooldown, lang);
+                // بعد كل مهمتين ناجحتين: راحة إضافية عشان ما يتراكم Rate Limit
+                let extraCooldown = 0;
+                if (okCount > 0 && okCount % 2 === 0) {
+                    extraCooldown = 180; // +3 دقائق
+                }
+                const waitSec = cooldown + extraCooldown;
+                if (extraCooldown > 0) {
+                    try {
+                        await interaction.editReply({
+                            content: [
+                                `⏸️ راحة إضافية بعد **${okCount}** مهام ناجحة`,
+                                `⏳ انتظار **${Math.ceil(waitSec / 60)} دقائق** قبل **${nextInfo.questName}**`,
+                                'عشان نقلل احتمال Rate Limit',
+                            ].join('\n'),
+                            components: [buildControlButtons(true)],
+                        });
+                    } catch { }
+                }
+                const cont = await waitQuestCooldown(interaction, state, nextInfo.questName, waitSec, lang);
                 if (!cont) break;
             }
         }
@@ -1047,7 +1066,7 @@ async function handleQuestInteraction(client, interaction) {
             return interaction.reply({ content: t(lang, 'only_one_running'), ephemeral: true });
         }
 
-        // cooldown بين المهام اليدوية (180 ثانية)
+        // cooldown بين المهام اليدوية
         const manualCooldownSec = COOLDOWN_NORMAL;
         const sinceLast = Date.now() - (state.lastFinishedAt || 0);
         if (state.lastFinishedAt && sinceLast < manualCooldownSec * 1000) {
