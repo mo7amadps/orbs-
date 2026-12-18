@@ -55,22 +55,37 @@ function getSuperProperties() {
     };
 }
 
+/**
+ * تنظيف التوكن من مسافات / علامات اقتباس / Bearer — سبب شائع لـ 401
+ */
+function sanitizeToken(raw) {
+    if (raw == null) return '';
+    let t = String(raw)
+        .replace(/[\u200B-\u200D\uFEFF]/g, '') // zero-width
+        .replace(/\r|\n|\t/g, '')
+        .trim();
+    // Discord أحياناً يلصق التوكن داخل كود أو اقتباس
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+        t = t.slice(1, -1).trim();
+    }
+    if (/^Bearer\s+/i.test(t)) t = t.replace(/^Bearer\s+/i, '').trim();
+    // بعض الناس تلصق "Token: xxx"
+    if (/^token\s*[:=]\s*/i.test(t)) t = t.replace(/^token\s*[:=]\s*/i, '').trim();
+    return t;
+}
+
 function getHeaders(token) {
+    const clean = sanitizeToken(token);
     const superProps = Buffer.from(JSON.stringify(getSuperProperties())).toString('base64');
     return {
-        Authorization: token,
+        Authorization: clean,
         Accept: '*/*',
         'Accept-Language': 'en-US',
         'Content-Type': 'application/json',
         'User-Agent': USER_AGENT,
         'X-Super-Properties': superProps,
         'X-Discord-Locale': 'en-US',
-        'X-Discord-Timezone': 'Asia/Saigon',
-
-/* ╔══════════════════════════════════════════════════════════════════╗
- * ║                 row                    ║
- * ║                       © row                               ║
- * ╚══════════════════════════════════════════════════════════════════╝ */
+        'X-Discord-Timezone': 'Asia/Riyadh',
         'X-Debug-Options': 'bugReporterEnabled',
         Origin: 'https://discord.com',
         Referer: 'https://discord.com/channels/@me',
@@ -85,4 +100,4 @@ function getHeaders(token) {
     };
 }
 
-module.exports = { getHeaders, USER_AGENT };
+module.exports = { getHeaders, USER_AGENT, sanitizeToken };

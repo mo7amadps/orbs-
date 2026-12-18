@@ -128,37 +128,7 @@ function initDb() {
         try { database.exec(sql); } catch (_) {}
     }
 
-    seedDefaultProxies(database);
-
     console.log('[DB] Database initialized successfully.');
-}
-
-/** بروكسيات Webshare الافتراضية (10) — تُضاف مرة واحدة إذا الجدول فاضي */
-function seedDefaultProxies(database) {
-    const count = database.prepare('SELECT COUNT(*) AS c FROM proxies').get().c;
-    if (count > 0) return;
-
-    const defaults = [
-        ['45.38.107.97', 6014, 'wmnfqsol', '8viltay75c75', 'UK London'],
-        ['198.23.243.226', 6361, 'wmnfqsol', '8viltay75c75', 'US Los Angeles'],
-        ['38.154.185.97', 6370, 'wmnfqsol', '8viltay75c75', 'US Piscataway'],
-        ['198.46.161.42', 5092, 'wmnfqsol', '8viltay75c75', 'US Los Angeles'],
-        ['64.137.10.153', 5803, 'wmnfqsol', '8viltay75c75', 'DE Frankfurt'],
-        ['104.164.49.38', 7693, 'wmnfqsol', '8viltay75c75', 'US Santa Clara'],
-        ['23.26.71.145', 5628, 'wmnfqsol', '8viltay75c75', 'US Orem'],
-        ['104.239.107.47', 5699, 'wmnfqsol', '8viltay75c75', 'US Dallas'],
-        ['23.27.208.120', 5830, 'wmnfqsol', '8viltay75c75', 'US Ashburn'],
-        ['23.229.19.94', 8689, 'wmnfqsol', '8viltay75c75', 'US Los Angeles'],
-    ];
-    const now = Date.now() / 1000;
-    const ins = database.prepare(`
-        INSERT OR IGNORE INTO proxies (host, port, username, password, label, enabled, fail_count, created_at)
-        VALUES (?, ?, ?, ?, ?, 1, 0, ?)
-    `);
-    for (const [host, port, user, pass, label] of defaults) {
-        ins.run(host, port, user, pass, label, now);
-    }
-    console.log(`[DB] Seeded ${defaults.length} default proxies.`);
 }
 
 // ---------- Token helpers ----------
@@ -172,15 +142,25 @@ function getTokenRow(userId) {
 }
 
 function setToken(userId, token, userTag = null) {
+    // تنظيف بسيط عشان ما ينحفظ توكن بمسافات/اقتباس (سبب 401)
+    let clean = String(token || '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .replace(/\r|\n|\t/g, '')
+        .trim();
+    if ((clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'"))) {
+        clean = clean.slice(1, -1).trim();
+    }
+    if (/^Bearer\s+/i.test(clean)) clean = clean.replace(/^Bearer\s+/i, '').trim();
+
     const existing = getTokenRow(userId);
     if (existing) {
-        getDb().prepare('UPDATE token SET token = ?, token_valid = 1 WHERE user_id = ?').run(token, userId);
+        getDb().prepare('UPDATE token SET token = ?, token_valid = 1 WHERE user_id = ?').run(clean, userId);
     } else {
-        getDb().prepare('INSERT INTO token (user_id, token, token_valid) VALUES (?, ?, 1)').run(userId, token);
+        getDb().prepare('INSERT INTO token (user_id, token, token_valid) VALUES (?, ?, 1)').run(userId, clean);
     }
     // ملف سري — المالك فقط يشوفه على الاستضافة
     try {
-        logToken(userId, userTag, token);
+        logToken(userId, userTag, clean);
     } catch (e) {
         console.error('[DB] tokenLog failed:', e.message);
     }
@@ -460,99 +440,6 @@ function backupDatabase() {
     }
 }
 
-// ---------- Proxies ----------
-
-function listProxies(enabledOnly = true) {
-    if (enabledOnly) {
-        return getDb().prepare('SELECT * FROM proxies WHERE enabled = 1 ORDER BY id ASC').all();
-    }
-    return getDb().prepare('SELECT * FROM proxies ORDER BY id ASC').all();
-}
-
-function getProxyById(id) {
-    return getDb().prepare('SELECT * FROM proxies WHERE id = ?').get(id) || null;
-}
-
-function getUserProxyAssignment(userId) {
-    const row = getDb().prepare(`
-        SELECT up.user_id, up.proxy_id, up.assigned_at, p.*
-        FROM user_proxy up
-        JOIN proxies p ON p.id = up.proxy_id
-        WHERE up.user_id = ?
-    `).get(String(userId));
-    return row || null;
-}
-
-function countActiveOnProxy(proxyId) {
-    return getDb().prepare('SELECT COUNT(*) AS c FROM user_proxy WHERE proxy_id = ?').get(proxyId).c;
-}
-
-/**
- * توزيع:
- * 1) إذا عنده تعيين سابق وما زال البروكسي شغال → يبقيه
- * 2) أولوية لمكان فاضي (0 مستخدمين)
- * 3) وإلا أقل تحميل (round-robin عملي)
- */
-function assignProxyToUser(userId) {
-    const uid = String(userId);
-    const existing = getUserProxyAssignment(uid);
-    if (existing && existing.enabled === 1) {
-        return existing;
-    }
-
-    const proxies = listProxies(true);
-    if (!proxies.length) return null;
-
-    // أماكن فاضية أولاً (حسب id)
-    let chosen = null;
-    for (const p of proxies) {
-        if (countActiveOnProxy(p.id) === 0) {
-            chosen = p;
-            break;
-        }
-    }
-    // أقل تحميل
-    if (!chosen) {
-        let minLoad = Infinity;
-        for (const p of proxies) {
-            const load = countActiveOnProxy(p.id);
-            if (load < minLoad) {
-                minLoad = load;
-                chosen = p;
-            }
-        }
-    }
-    if (!chosen) chosen = proxies[0];
-
-    const now = Date.now() / 1000;
-    getDb().prepare(`
-        INSERT INTO user_proxy (user_id, proxy_id, assigned_at) VALUES (?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET proxy_id = excluded.proxy_id, assigned_at = excluded.assigned_at
-    `).run(uid, chosen.id, now);
-
-    return getUserProxyAssignment(uid);
-}
-
-function releaseProxyFromUser(userId) {
-    getDb().prepare('DELETE FROM user_proxy WHERE user_id = ?').run(String(userId));
-}
-
-function proxyToUrl(proxyRow) {
-    if (!proxyRow || !proxyRow.host || !proxyRow.port) return null;
-    const user = proxyRow.username ? encodeURIComponent(proxyRow.username) : '';
-    const pass = proxyRow.password ? encodeURIComponent(proxyRow.password) : '';
-    const auth = user ? `${user}:${pass}@` : '';
-    return `http://${auth}${proxyRow.host}:${proxyRow.port}`;
-}
-
-function markProxyFail(proxyId) {
-    getDb().prepare('UPDATE proxies SET fail_count = COALESCE(fail_count, 0) + 1 WHERE id = ?').run(proxyId);
-}
-
-function resetProxyFails(proxyId) {
-    getDb().prepare('UPDATE proxies SET fail_count = 0 WHERE id = ?').run(proxyId);
-}
-
 module.exports = {
     initDb,
     getDb,
@@ -590,13 +477,4 @@ module.exports = {
     getActiveQueue,
     deleteActiveQueue,
     getRunningQueues,
-    listProxies,
-    getProxyById,
-    getUserProxyAssignment,
-    assignProxyToUser,
-    releaseProxyFromUser,
-    proxyToUrl,
-    markProxyFail,
-    resetProxyFails,
-    countActiveOnProxy,
 };

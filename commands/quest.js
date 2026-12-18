@@ -15,14 +15,13 @@ const {
 } = require('discord.js');
 
 const fetch = require('node-fetch');
-const { getHeaders } = require('../utils/headers');
+const { getHeaders, sanitizeToken } = require('../utils/headers');
 const { EMOJIES } = require('../utils/emojis');
 const {
     getToken, setToken, getUserStats, getFirstToken, getTokenRow,
     getLanguage, setTokenValid, setSetting, getSetting,
     shouldSendClaimReminder, markClaimReminderSent,
     saveActiveQueue, updateActiveQueue, getActiveQueue, deleteActiveQueue, getRunningQueues,
-    releaseProxyFromUser, assignProxyToUser, getUserProxyAssignment,
 } = require('../database/db');
 const { solveQuest, stopQuestTask, autoSolveQuest } = require('../handler/handler');
 const { buildQuestEmbed, extractQuestInfo, isManualTaskName } = require('../utils/questCard');
@@ -66,7 +65,8 @@ async function waitQuestCooldown(interaction, state, nextQuestName, cooldownSec,
             lastDisplayedSecond = remainingSeconds;
             try {
                 await interaction.editReply({
-                    content: t(lang, 'cooldown_wait', { name: nextQuestName, sec: remainingSeconds }),
+                    content: `${t(lang, 'cooldown_wait', { name: nextQuestName, sec: remainingSeconds })}\n⏹️ Stop يلغي الانتظار والطابور`,
+                    components: [buildStopOnlyButton()],
                 });
             } catch { }
         }
@@ -75,7 +75,7 @@ async function waitQuestCooldown(interaction, state, nextQuestName, cooldownSec,
 
     if (state.isRunning) {
         try {
-            await interaction.editReply({ content: t(lang, 'cooldown_done', { name: nextQuestName }) });
+            await interaction.editReply({ content: t(lang, 'cooldown_done', { name: nextQuestName }), components: [buildStopOnlyButton()] });
         } catch { }
     }
     return state.isRunning;
@@ -121,7 +121,7 @@ async function waitEnrollmentBlock(interaction, state, retryAfterSec, lang) {
                         `⏳ انتظار تلقائي: **${remaining}s** ثم نكمل الطابور`,
                         '⏹️ Stop يلغي الانتظار والطابور',
                     ].join('\n'),
-                    components: [buildControlButtons(true)],
+                    components: [buildStopOnlyButton()],
                 });
             } catch { }
         }
@@ -135,7 +135,11 @@ async function waitEnrollmentBlock(interaction, state, retryAfterSec, lang) {
  */
 async function verifyToken(token) {
     try {
-        const headers = getHeaders(token);
+        const clean = sanitizeToken(token);
+        if (!clean || clean.length < 20) {
+            return { ok: false, status: 401, user: null, error: 'token too short' };
+        }
+        const headers = getHeaders(clean);
         const resp = await fetch('https://discord.com/api/v9/users/@me', { headers });
         if (resp.status === 401 || resp.status === 403) {
             return { ok: false, status: resp.status, user: null };
@@ -265,6 +269,17 @@ function buildControlButtons(isVipUser) {
     return row;
 }
 
+/** أثناء تشغيل Auto All: زر Stop فقط (واضح تحت المهمة الحالية) */
+function buildStopOnlyButton() {
+    return new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId('quest_stop')
+            .setLabel('Stop / توقف')
+            .setStyle(ButtonStyle.Danger)
+            .setEmoji('⏹️'),
+    );
+}
+
 function buildFilterButtons(lang) {
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('quest_filter_all').setLabel(t(lang, 'filter_all')).setStyle(ButtonStyle.Primary).setEmoji('📋'),
@@ -298,13 +313,17 @@ function filterQuests(quests, filterKey) {
 function resolveToken(interaction) {
     const tokenOption = interaction.options.getString('token');
     if (tokenOption) {
-        const token = tokenOption.trim();
+        const token = sanitizeToken(tokenOption);
+        if (!token || token.length < 20) return null;
         const tag = interaction.user.tag || interaction.user.username || String(interaction.user.id);
         setToken(interaction.user.id, token, tag);
+        // توكن جديد = اعتبره صالح لحد ما يفشل تحقق حقيقي
+        try { setTokenValid(interaction.user.id, true); } catch { }
         return token;
     }
     const row = getToken(interaction.user.id);
-    return (row && row.token) || null;
+    if (!row || !row.token) return null;
+    return sanitizeToken(row.token) || null;
 }
 
 // ─── /quest (Normal) — server only, Starter, ephemeral ───────────────────────
@@ -668,7 +687,6 @@ async function handleQuestInteraction(client, interaction) {
             state.isRunning = false;
             if (state.qId) stopQuestTask(userId, state.qId);
             try { deleteActiveQueue(userId); } catch { }
-            try { releaseProxyFromUser(userId); } catch { }
             // لا نحذف الـ state فوراً أثناء الطابور؛ isRunning=false يكفي يوقف الحلقات
             try {
                 await interaction.update({
@@ -679,7 +697,6 @@ async function handleQuestInteraction(client, interaction) {
             } catch { }
         }
         try { deleteActiveQueue(userId); } catch { }
-        try { releaseProxyFromUser(userId); } catch { }
         return interaction.reply({ content: '⏹️ تم الإيقاف.', ephemeral: true });
     }
 
@@ -853,11 +870,14 @@ async function handleQuestInteraction(client, interaction) {
 
             try {
                 await interaction.editReply({
-                    content: `⚡ Auto All (**${modeLabel}**) · ${quests.length} مهمة\n⏱ ${eta.label}\n` +
-                        `[${i + 1}/${quests.length}] **${info.questName}** (${info.minutes || '?'}m)\n` +
-                        `✅ ${okCount} · ❌ ${failCount}` +
-                        (skippedManualCount ? ` · ✋ ${skippedManualCount}` : ''),
-                    components: [buildControlButtons(true)],
+                    content: [
+                        `⚡ Auto All (**${modeLabel}**) · ${quests.length} مهمة · ⏱ ${eta.label}`,
+                        `[${i + 1}/${quests.length}] **${info.questName}** (${info.minutes || '?'}m)`,
+                        `✅ ${okCount} · ❌ ${failCount}` + (skippedManualCount ? ` · ✋ ${skippedManualCount}` : ''),
+                        '',
+                        '⏹️ اضغط **Stop** لإيقاف هالمهمة والطابور',
+                    ].join('\n'),
+                    components: [buildStopOnlyButton()],
                 });
             } catch { }
 
@@ -891,7 +911,7 @@ async function handleQuestInteraction(client, interaction) {
                                 `✅ ${okCount} · ❌ ${failCount}`,
                                 'جرب بعد كم دقيقة `/vip-quest`',
                             ].join('\n'),
-                            components: [buildControlButtons(true)],
+                            components: [buildStopOnlyButton()],
                         });
                     } catch { }
                     state.isRunning = false;
@@ -910,7 +930,7 @@ async function handleQuestInteraction(client, interaction) {
                             '',
                             '⏹️ Stop يلغي الانتظار والطابور',
                         ].join('\n'),
-                        components: [buildControlButtons(true)],
+                        components: [buildStopOnlyButton()],
                     });
                 } catch { }
                 const cont = await waitEnrollmentBlock(interaction, state, retrySec, lang);
@@ -918,7 +938,7 @@ async function handleQuestInteraction(client, interaction) {
                 try {
                     await interaction.editReply({
                         content: `🔄 انفك الـ Rate Limit — نكمل **${info.questName}**...\n✅ ${okCount} · ❌ ${failCount}`,
-                        components: [buildControlButtons(true)],
+                        components: [buildStopOnlyButton()],
                     });
                 } catch { }
                 ok = await solveQuest({
@@ -986,8 +1006,10 @@ async function handleQuestInteraction(client, interaction) {
                                 `⏸️ راحة إضافية بعد **${okCount}** مهام ناجحة`,
                                 `⏳ انتظار **${Math.ceil(waitSec / 60)} دقائق** قبل **${nextInfo.questName}**`,
                                 'عشان نقلل احتمال Rate Limit',
+                                '',
+                                '⏹️ Stop يلغي الانتظار والطابور',
                             ].join('\n'),
-                            components: [buildControlButtons(true)],
+                            components: [buildStopOnlyButton()],
                         });
                     } catch { }
                 }
@@ -1007,9 +1029,7 @@ async function handleQuestInteraction(client, interaction) {
             console.error('[Queue] delete failed:', e.message);
         }
         try {
-            releaseProxyFromUser(userId);
         } catch (e) {
-            console.error('[Proxy] release failed:', e.message);
         }
 
         const fmtList = (arr, limit = 8) => {
@@ -1121,7 +1141,6 @@ async function handleQuestInteraction(client, interaction) {
 
         state.isRunning = false;
         state.lastFinishedAt = Date.now();
-        try { releaseProxyFromUser(userId); } catch { }
         return;
     }
 
@@ -1415,7 +1434,6 @@ async function resumeRunningQueues(client) {
             state.isRunning = false;
             state.queueMode = false;
             try { deleteActiveQueue(userId); } catch { }
-            try { releaseProxyFromUser(userId); } catch { }
 
             try {
                 await user.send({

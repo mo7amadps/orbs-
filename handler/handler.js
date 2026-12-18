@@ -13,55 +13,16 @@
 // handler.js - Quest execution engine
 
 const fetch = require('node-fetch');
-const { HttpsProxyAgent } = require('https-proxy-agent');
-const { getHeaders } = require('../utils/headers');
+const { getHeaders, sanitizeToken } = require('../utils/headers');
 const { EMOJIES } = require('../utils/emojis');
 const {
     incrementQuestStats, getQuietMode, getLanguage,
     shouldSendClaimReminder, markClaimReminderSent,
-    assignProxyToUser, releaseProxyFromUser, proxyToUrl, getUserProxyAssignment,
 } = require('../database/db');
 const { t } = require('../utils/i18n');
 const { isManualTaskName, getManualRequirement } = require('../utils/questCard');
 
 const CLAIM_REMINDER_MS = 3 * 60 * 1000; // 3 دقائق
-
-/** agent cache per proxy URL */
-const agentCache = new Map();
-/** proxy per token أثناء التشغيل (آمن مع تزامن أكثر من مهمة) */
-const tokenProxyMap = new Map(); // tokenKey -> proxyUrl
-
-function getProxyAgent(proxyUrl) {
-    if (!proxyUrl) return null;
-    if (agentCache.has(proxyUrl)) return agentCache.get(proxyUrl);
-    try {
-        const agent = new HttpsProxyAgent(proxyUrl);
-        agentCache.set(proxyUrl, agent);
-        return agent;
-    } catch (e) {
-        console.error('[Proxy] agent create failed:', e.message);
-        return null;
-    }
-}
-
-/** Proxy off by default — free datacenter proxies often invalidate Discord user tokens */
-function isProxyEnabled() {
-    const v = String(process.env.PROXY_ENABLED || '').trim().toLowerCase();
-    return v === '1' || v === 'true' || v === 'yes' || v === 'on';
-}
-
-/** Resolve proxy URL for a Discord user (assign if needed). Returns null if proxies disabled. */
-function resolveUserProxyUrl(userId) {
-    if (!isProxyEnabled()) return null;
-    try {
-        let row = getUserProxyAssignment(userId);
-        if (!row) row = assignProxyToUser(userId);
-        return proxyToUrl(row);
-    } catch (e) {
-        console.error('[Proxy] resolve failed:', e.message);
-        return null;
-    }
-}
 
 // Map: `${userId}_${qId}` => { cancelled: bool }
 const runningTasks = new Map();
@@ -330,21 +291,15 @@ async function safeEdit(dmMessage, payload) {
  * - يحترم retry_after + X-RateLimit-Scope
  * - retries قليلة عشان ما نضاعف الـ 429 (كل 429 يحسب invalid request)
  */
-async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000, maxWait = 120, token = null, proxyUrl = null } = {}) {
+async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000, maxWait = 120, token = null } = {}) {
     let lastErr = null;
     const authToken = token || (options.headers && (options.headers.Authorization || options.headers.authorization)) || null;
-    let effectiveProxy = proxyUrl;
-    if (!effectiveProxy && authToken) {
-        effectiveProxy = tokenProxyMap.get(tokenKey(authToken)) || null;
-    }
-    const agent = getProxyAgent(effectiveProxy);
-    const opts = agent ? { ...options, agent } : options;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
             if (authToken) await waitTokenCooldown(authToken);
 
-            const resp = await enqueueApi(() => fetch(url, opts));
+            const resp = await enqueueApi(() => fetch(url, options));
 
             if (resp.status === 429) {
                 let waitSec = 15 * Math.pow(2, attempt);
@@ -850,7 +805,7 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
 }
 
 // ─── Core quest runner ────────────────────────────────────────────────────────
-async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false, proxyUrl = null }) {
+async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false }) {
     const taskConfig = questConfig.task_config || questConfig.task_config_v2 || questConfig.taskConfigV2 || questConfig.taskConfig || {};
     const tasks = taskConfig.tasks || {};
 
@@ -884,7 +839,7 @@ async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode
         return false;
     }
 
-    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet, proxyUrl };
+    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet };
     if (taskName.startsWith('WATCH')) {
         return handleVideoQuest(common);
     } else if (isPlayTask(taskName) || taskName === 'PLAY_ON_DESKTOP') {
@@ -916,32 +871,18 @@ async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode
 //   true  = تذكير بعد كل مهمة (وضع عادي /quest)
 //   false = بدون تذكير (VIP أثناء Auto All — التذكير مرة واحدة بعد ما تخلص كل المهام)
 async function solveQuest({ interaction, token, qId, qName, questConfig, speedMode = 'normal', sendClaimReminder = true, isVip = false }) {
-    const headers = getHeaders(token);
+    const cleanToken = sanitizeToken(token);
+    const headers = getHeaders(cleanToken);
     const userId = interaction.user.id;
     const lang = getLanguage(userId) || 'en';
     const quiet = getQuietMode(userId);
-
-    // توزيع بروكسي: مكان فاضي أولاً، وإلا أقل تحميل
-    const proxyUrl = resolveUserProxyUrl(userId);
-    if (proxyUrl && token) {
-        tokenProxyMap.set(tokenKey(token), proxyUrl);
-    }
-    if (proxyUrl) {
-        const assigned = getUserProxyAssignment(userId);
-        console.log(`[Proxy] user=${userId} → ${assigned ? `${assigned.host}:${assigned.port} (${assigned.label || ''})` : proxyUrl}`);
-    }
 
     await acquireRunSlot(!!isVip);
     try {
         let dmMessage;
         try {
             const dmChannel = await interaction.user.createDM();
-            const enrollLines = [t(lang, 'quest_enrolling') || 'Enrolling...'];
-            if (proxyUrl) {
-                const a = getUserProxyAssignment(userId);
-                if (a) enrollLines.push(`🌐 Proxy: ${a.label || a.host}`);
-            }
-            dmMessage = await dmChannel.send(buildProgressComponents(qName, enrollLines));
+            dmMessage = await dmChannel.send(buildProgressComponents(qName, [t(lang, 'quest_enrolling') || 'Enrolling...'], { showStop: true }));
         } catch {
             try {
                 await interaction.followUp({
@@ -971,7 +912,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             if (root.traffic_metadata_sealed != null) enrollBody.traffic_metadata_sealed = root.traffic_metadata_sealed;
         }
 
-        // Enroll عبر الطابور الآمن — retries قليلة عشان ما نضاعف الـ 429
+        // Enroll عبر الطابور الآمن (بدون بروكسي)
         let enrollResp = null;
         let rateLimited = false;
         let retryAfterSec = 60;
@@ -980,7 +921,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             enrollResp = await fetchWithRetry(
                 `https://discord.com/api/v9/quests/${qId}/enroll`,
                 { method: 'POST', headers, body: JSON.stringify(enrollBody) },
-                { retries: 2, baseDelay: 4000, maxWait: 150, token, proxyUrl }
+                { retries: 1, baseDelay: 4000, maxWait: 120, token: cleanToken }
             );
         } catch (err) {
             const msg = err.message || '';
@@ -1009,10 +950,30 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
                 return false;
             }
             if (enrollResp && enrollResp.status === 401) {
-                await safeEdit(dmMessage, buildProgressComponents(qName, [
-                    `${EMOJIES.error} التوكن انرفض (401) — ديسكورد غالباً غيّره أو أبطله.`,
-                    'سجّل دخول من المتصفح وجيب توكن جديد من `/script`.',
-                ]));
+                // تأكد: هل التوكن فعلاً ميت؟
+                let reallyDead = false;
+                try {
+                    const check = await fetch('https://discord.com/api/v9/users/@me', { headers });
+                    reallyDead = check.status === 401 || check.status === 403;
+                } catch { reallyDead = true; }
+
+                if (reallyDead) {
+                    try {
+                        const { setTokenValid } = require('../database/db');
+                        setTokenValid(userId, false);
+                    } catch { }
+                    await safeEdit(dmMessage, buildProgressComponents(qName, [
+                        `${EMOJIES.error} التوكن انرفض (401) — ديسكورد غيّره أو أبطله.`,
+                        'سجّل دخول من المتصفح وجيب توكن جديد من `/script`.',
+                        '⚠️ لا تلصق التوكن في الشات العام.',
+                    ]));
+                } else {
+                    await safeEdit(dmMessage, buildProgressComponents(qName, [
+                        `${EMOJIES.error} التسجيل فشل (401) لكن التوكن لسا شغال.`,
+                        'غالباً ضغط مؤقت / حظر enroll على المهمة.',
+                        'انتظر دقيقة وجرب نفس المهمة أو مهمة ثانية.',
+                    ]));
+                }
                 return false;
             }
             if (enrollResp && enrollResp.status === 403) {
@@ -1044,7 +1005,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
         runningTasks.set(key, ctrl);
 
         try {
-            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet, proxyUrl });
+            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet });
             if (completed) {
                 try { incrementQuestStats(userId, qName); } catch { }
                 if (sendClaimReminder && !quiet && shouldSendClaimReminder(userId)) {
@@ -1066,7 +1027,6 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             runningTasks.delete(key);
         }
     } finally {
-        if (token) tokenProxyMap.delete(tokenKey(token));
         releaseRunSlot();
     }
 }
@@ -1075,7 +1035,8 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
 // في الـ auto mode البوت ميبعتش DM للـ enroll أو progress
 // بيبعت DM بس في حالتين: اكتشاف كويست جديد (في notifier) + اكتمال الكويست (في notifier)
 async function autoSolveQuest({ user, token, qId, qName, questConfig, speedMode = 'fast' }) {
-    const headers = getHeaders(token);
+    const cleanToken = sanitizeToken(token);
+    const headers = getHeaders(cleanToken);
     const lang = getLanguage(user.id) || 'en';
     // VIP Auto: always quiet progress (reminder-only mode)
     const quiet = true;
