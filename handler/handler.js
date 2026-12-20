@@ -13,7 +13,7 @@
 // handler.js - Quest execution engine
 
 const fetch = require('node-fetch');
-const { getHeaders, sanitizeToken } = require('../utils/headers');
+const { getHeaders, sanitizeToken, resetFingerprint, rotateSessionIds } = require('../utils/headers');
 const { EMOJIES } = require('../utils/emojis');
 const {
     incrementQuestStats, getQuietMode, getLanguage,
@@ -34,7 +34,8 @@ let activeRuns = 0;
 const slotWaiters = []; // { priority, resolve }
 
 // طابور طلبات عالمي — يمنع burst من عدة حسابات على نفس الـ IP (Railway)
-const MIN_GAP_MS = 3000; // فاصل 3 ثواني بين أي طلبين quest API
+// فاصل بشري متغير قليلاً بين الطلبات
+const MIN_GAP_MS = 3200;
 let lastApiCallAt = 0;
 let apiChain = Promise.resolve();
 
@@ -55,6 +56,35 @@ function jitter(ms, pct = 0.25) {
     return Math.max(200, Math.floor(ms + j));
 }
 
+/**
+ * تأخير بأسلوب بشري أكثر:
+ * - jitter أعلى
+ * - أحياناً توقف إضافي (كأنه راح يروح أو طفى الشاشة أو فتح تبويب ثاني)
+ * - تباين طبيعي بين الطلبات
+ */
+function humanDelay(baseMs, options = {}) {
+    const {
+        pct = 0.35,                 // تباين أعلى من الـ jitter العادي
+        distractionChance = 0.14,   // احتمال توقف بشري إضافي
+        distractionMin = 12000,     // أقل توقف إضافي (12 ثانية)
+        distractionMax = 55000,     // أعلى توقف إضافي (~55 ثانية)
+        minMs = 800,
+    } = options;
+
+    let ms = jitter(baseMs, pct);
+
+    // توقف بشري عشوائي (محاكاة انشغال المستخدم)
+    if (Math.random() < distractionChance) {
+        const extra = distractionMin + Math.random() * (distractionMax - distractionMin);
+        ms += Math.floor(extra);
+    }
+
+    // تباين صغير إضافي عشان ما تكون الفترات متشابهة
+    ms += Math.floor((Math.random() - 0.5) * 4000);
+
+    return Math.max(minMs, Math.floor(ms));
+}
+
 async function waitTokenCooldown(token) {
     const key = tokenKey(token);
     const until = tokenCooldownUntil.get(key) || 0;
@@ -73,7 +103,9 @@ function setTokenCooldown(token, sec) {
 /** كل طلبات الـ quest API تمر من هنا — spacing + cooldown + retry */
 function enqueueApi(fn) {
     const run = apiChain.then(async () => {
-        const gap = MIN_GAP_MS - (Date.now() - lastApiCallAt);
+        // فاصل بشري متغير بين الطلبات (بدل رقم ثابت)
+        const needed = jitter(MIN_GAP_MS, 0.35);
+        const gap = needed - (Date.now() - lastApiCallAt);
         if (gap > 0) await sleep(gap);
         lastApiCallAt = Date.now();
         return fn();
@@ -363,20 +395,23 @@ function claimOpts(qId, lang, color) {
 }
 
 // ─── Video Quest ───────────────────────────────────────────────────────────────
-async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang = 'en', quiet = false }) {
+async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang = 'en', quiet = false, token = null }) {
     const startTime = Date.now();
     let secondsDone = 0;
+    let reportedTs = 0; // آخر timestamp أبلغناه (أسلوب بشري: أحياناً يتأخر شوي)
     const progressLines = [];
     let completed = false;
-    // أبطأ = أقل Rate Limit (~35-45s بين كل video-progress)
-    const interval = jitter(40000, 0.15);
+    let beatCount = 0;
     const color = TASK_COLORS.WATCH_VIDEO;
+
+    // تأخير أولي بشري قبل أول تقرير (كأن الشخص فتح الفيديو وبدأ يشوف)
+    await sleep(humanDelay(3500, { pct: 0.4, distractionChance: 0.05, distractionMin: 1000, distractionMax: 6000, minMs: 1500 }));
 
     if (!quiet) {
         await safeEdit(dmMessage, buildProgressComponents(qName, [t(lang, 'quest_starting') || 'Starting...'], { color, showStop: true }));
     }
 
-    const maxMs = (secondsNeeded * 1000) + (5 * 60 * 1000);
+    const maxMs = (secondsNeeded * 1000) + (8 * 60 * 1000);
     while (!completed && secondsDone < secondsNeeded) {
         if (ctrl.cancelled) {
             await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_stopped') || 'Quest Stopped', [t(lang, 'quest_stopped_by_user') || 'Stopped by user.'], { color }));
@@ -387,14 +422,47 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
             await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
             return false;
         }
-        await sleep(interval);
+
+        // فاصل بشري متغير (~32-55s + أحياناً توقف أطول)
+        const waitMs = humanDelay(42000, {
+            pct: 0.38,
+            distractionChance: 0.16,
+            distractionMin: 10000,
+            distractionMax: 48000,
+            minMs: 18000,
+        });
+        await sleep(waitMs);
+
         if (ctrl.cancelled) {
             await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_stopped') || 'Quest Stopped', [t(lang, 'quest_stopped_by_user') || 'Stopped by user.'], { color }));
             return false;
         }
 
+        // أحياناً نتخطى تقرير واحد (كأنه الشخص طفى الشاشة أو راح يروح) — يقلل نمط الطلبات المنتظم
+        if (Math.random() < 0.08 && reportedTs > 0 && (Date.now() - startTime) / 1000 < secondsNeeded * 0.9) {
+            continue;
+        }
+
+        // كل بضعة طلبات: نحدّث الـ headers (client_app_state / referer) بدون تغيير بصمة الجلسة
+        beatCount++;
+        if (token && beatCount % 3 === 0) {
+            try {
+                const fresh = getHeaders(token);
+                Object.keys(headers).forEach(k => delete headers[k]);
+                Object.assign(headers, fresh);
+            } catch { }
+        }
+
         const elapsed = (Date.now() - startTime) / 1000;
-        const timestamp = Math.min(secondsNeeded, elapsed);
+        // أسلوب بشري: أحياناً نبلغ بتقدم أقل شوي (كأنه تأخر في التقرير) ثم نلحق
+        let lag = 0;
+        if (Math.random() < 0.35 && elapsed > 20) {
+            lag = 3 + Math.random() * 12; // يتأخر 3-15 ثانية أحياناً
+        }
+        let timestamp = Math.min(secondsNeeded, Math.max(reportedTs + 1, elapsed - lag));
+        // ما نرجع للخلف أبداً
+        timestamp = Math.max(timestamp, reportedTs);
+        timestamp = Math.min(secondsNeeded, timestamp);
 
         let resp;
         try {
@@ -404,26 +472,24 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
                 body: JSON.stringify({ timestamp: Math.floor(timestamp) }),
             }, { retries: 2, baseDelay: 3000, maxWait: 90 });
         } catch (err) {
-            // بعد retries فشل — ننتظر ونكمل الحلقة بدل ما نقتل المهمة
             progressLines.push(`[WAIT] ${err.message.slice(0, 60)}`);
             if (!quiet) await safeEdit(dmMessage, buildProgressComponents(qName, progressLines, { color, showStop: true }));
-            await sleep(jitter(20000, 0.2));
+            await sleep(humanDelay(22000, { pct: 0.3, distractionChance: 0.1 }));
             continue;
         }
 
         if (resp.status === 429) {
             progressLines.push('[RATE LIMIT] waiting then continue...');
             if (!quiet) await safeEdit(dmMessage, buildProgressComponents(qName, progressLines, { color, showStop: true }));
-            await sleep(jitter(25000, 0.2));
+            await sleep(humanDelay(28000, { pct: 0.25, distractionChance: 0.08 }));
             continue;
         }
 
         if (resp.status !== 200) {
             const errText = await resp.text().catch(() => '');
-            // أخطاء مؤقتة — لا تقتل المهمة
             if (resp.status >= 500) {
                 progressLines.push(`[TEMP] API ${resp.status}`);
-                await sleep(jitter(15000, 0.2));
+                await sleep(humanDelay(16000, { pct: 0.3 }));
                 continue;
             }
             progressLines.push(`[ERROR] API ${resp.status}: ${errText.slice(0, 80)}`);
@@ -433,6 +499,7 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
 
         const data = await resp.json();
         completed = data.completed_at != null;
+        reportedTs = timestamp;
         secondsDone = timestamp;
 
         const percent = Math.floor((secondsDone / secondsNeeded) * 100);
@@ -453,7 +520,7 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
     }
 
     if (!completed) {
-        await sleep(2000);
+        await sleep(humanDelay(2500, { pct: 0.4, distractionChance: 0 }));
         try {
             await fetch(`https://discord.com/api/v9/quests/${qId}/video-progress`, {
                 method: 'POST',
@@ -474,7 +541,7 @@ async function handleVideoQuest({ dmMessage, headers, qId, qName, secondsNeeded,
 }
 
 // ─── Play Quest ────────────────────────────────────────────────────────────────
-async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, questConfig, speedMode = 'normal', ctrl, lang = 'en', quiet = false, taskName = null }) {
+async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, questConfig, speedMode = 'normal', ctrl, lang = 'en', quiet = false, taskName = null, token = null }) {
     // Support both old (config.application.id) and new (taskConfigV2.tasks.*.applications[0].id) paths
     const appId = getApplicationId(questConfig, taskName);
     const color = TASK_COLORS.PLAY_ON_DESKTOP;
@@ -487,19 +554,23 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
         return false;
     }
 
-    // Play: heartbeat أبطأ عشان ما نبلع 429
-    const interval = jitter(speedMode === 'fast' ? 75000 : 90000, 0.12);
+    // Play: heartbeat بأسلوب بشري — فترات متغيرة + توقفات عشوائية
+    const baseInterval = speedMode === 'fast' ? 78000 : 95000;
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
+    let beatCount = 0;
     const uiThrottle = speedMode === 'fast' ? 2 : 1;
+
+    // تأخير أولي كأن الشخص فتح اللعبة
+    await sleep(humanDelay(4000, { pct: 0.45, distractionChance: 0.08, distractionMin: 1500, distractionMax: 9000, minMs: 2000 }));
 
     if (!quiet) {
         await safeEdit(dmMessage, buildProgressComponents(qName, [t(lang, 'quest_starting') || 'Starting...'], { color, showStop: true }));
     }
 
     const startedAt = Date.now();
-    const maxMs = (secondsNeeded * 1000) + (10 * 60 * 1000);
+    const maxMs = (secondsNeeded * 1000) + (12 * 60 * 1000);
     let lastProgress = -1;
     let stuckBeats = 0;
 
@@ -518,6 +589,23 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
             progressLines.push('[TIMEOUT] no finish — stopped to avoid hang');
             await safeEdit(dmMessage, buildProgressComponents(t(lang, 'quest_error') || 'Quest Error', progressLines, { color }));
             return false;
+        }
+
+        // أحياناً نتخطى heartbeat واحد (محاكاة AFK قصير) بدون ما نوقف التقدم النهائي
+        if (Math.random() < 0.07 && secondsDone > 30 && secondsDone < secondsNeeded * 0.85) {
+            const skipWait = humanDelay(baseInterval * 0.6, { pct: 0.3, distractionChance: 0.2, minMs: 20000 });
+            await sleep(skipWait);
+            continue;
+        }
+
+        // تحديث headers كل بضعة heartbeats (client_app_state / referer)
+        beatCount++;
+        if (token && beatCount % 3 === 0) {
+            try {
+                const fresh = getHeaders(token);
+                Object.keys(headers).forEach(k => delete headers[k]);
+                Object.assign(headers, fresh);
+            } catch { }
         }
 
         let resp;
@@ -573,7 +661,15 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
             uiCounter = 0;
         }
 
-        await sleep(interval);
+        // فاصل بشري متغير بين الـ heartbeats
+        const waitMs = humanDelay(baseInterval, {
+            pct: speedMode === 'fast' ? 0.28 : 0.38,
+            distractionChance: speedMode === 'fast' ? 0.10 : 0.15,
+            distractionMin: 8000,
+            distractionMax: speedMode === 'fast' ? 35000 : 50000,
+            minMs: speedMode === 'fast' ? 45000 : 55000,
+        });
+        await sleep(waitMs);
     }
 
     try {
@@ -593,20 +689,22 @@ async function handlePlayQuest({ dmMessage, headers, qId, qName, secondsNeeded, 
     return true;
 }
 
-// ─── Activity Quest ────────────────────────────────────────────────────────────
+// ─── Stream Quest ──────────────────────────────────────────────────────────────
 async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
-    // Stream: أبطأ
-    const interval = jitter(speedMode === 'fast' ? 50000 : 60000, 0.12);
+    // Stream: فترات بشرية متغيرة
+    const baseInterval = speedMode === 'fast' ? 52000 : 65000;
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
     const uiThrottle = speedMode === 'fast' ? 2 : 1;
     const color = TASK_COLORS.STREAM_ON_DESKTOP;
     const startedAt = Date.now();
-    const maxMs = (secondsNeeded * 1000) + (10 * 60 * 1000);
+    const maxMs = (secondsNeeded * 1000) + (12 * 60 * 1000);
     let lastProgress = -1;
     let stuckBeats = 0;
+
+    await sleep(humanDelay(3500, { pct: 0.4, distractionChance: 0.06, distractionMin: 1000, distractionMax: 7000, minMs: 1500 }));
 
     if (!quiet) {
         await safeEdit(dmMessage, buildProgressComponents(qName, [t(lang, 'quest_starting') || 'Starting...'], { color, showStop: true }));
@@ -682,7 +780,14 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
             uiCounter = 0;
         }
 
-        await sleep(interval);
+        const waitMs = humanDelay(baseInterval, {
+            pct: speedMode === 'fast' ? 0.28 : 0.36,
+            distractionChance: speedMode === 'fast' ? 0.10 : 0.14,
+            distractionMin: 7000,
+            distractionMax: speedMode === 'fast' ? 30000 : 45000,
+            minMs: speedMode === 'fast' ? 30000 : 38000,
+        });
+        await sleep(waitMs);
     }
 
     try {
@@ -704,17 +809,19 @@ async function handleStreamQuest({ dmMessage, headers, qId, qName, secondsNeeded
 
 async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeeded, speedMode = 'normal', ctrl, lang = 'en', quiet = false }) {
     const streamKey = 'call:1:1';
-    // Stream: أبطأ
-    const interval = jitter(speedMode === 'fast' ? 50000 : 60000, 0.12);
+    // Activity: فترات بشرية متغيرة
+    const baseInterval = speedMode === 'fast' ? 52000 : 65000;
     let secondsDone = 0;
     const progressLines = [];
     let uiCounter = 0;
     const uiThrottle = speedMode === 'fast' ? 2 : 1;
     const color = TASK_COLORS.PLAY_ACTIVITY;
     const startedAt = Date.now();
-    const maxMs = (secondsNeeded * 1000) + (10 * 60 * 1000);
+    const maxMs = (secondsNeeded * 1000) + (12 * 60 * 1000);
     let lastProgress = -1;
     let stuckBeats = 0;
+
+    await sleep(humanDelay(3500, { pct: 0.4, distractionChance: 0.06, distractionMin: 1000, distractionMax: 7000, minMs: 1500 }));
 
     if (!quiet) {
         await safeEdit(dmMessage, buildProgressComponents(qName, [t(lang, 'quest_starting') || 'Starting...'], { color, showStop: true }));
@@ -784,7 +891,14 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
             uiCounter = 0;
         }
 
-        await sleep(interval);
+        const waitMs = humanDelay(baseInterval, {
+            pct: speedMode === 'fast' ? 0.28 : 0.36,
+            distractionChance: speedMode === 'fast' ? 0.10 : 0.14,
+            distractionMin: 7000,
+            distractionMax: speedMode === 'fast' ? 30000 : 45000,
+            minMs: speedMode === 'fast' ? 30000 : 38000,
+        });
+        await sleep(waitMs);
     }
 
     try {
@@ -805,7 +919,7 @@ async function handleActivityQuest({ dmMessage, headers, qId, qName, secondsNeed
 }
 
 // ─── Core quest runner ────────────────────────────────────────────────────────
-async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false }) {
+async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang = 'en', quiet = false, token = null }) {
     const taskConfig = questConfig.task_config || questConfig.task_config_v2 || questConfig.taskConfigV2 || questConfig.taskConfig || {};
     const tasks = taskConfig.tasks || {};
 
@@ -839,7 +953,7 @@ async function runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode
         return false;
     }
 
-    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet };
+    const common = { dmMessage, headers, qId, qName, secondsNeeded, ctrl, lang, quiet, token };
     if (taskName.startsWith('WATCH')) {
         return handleVideoQuest(common);
     } else if (isPlayTask(taskName) || taskName === 'PLAY_ON_DESKTOP') {
@@ -950,6 +1064,8 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
                 return false;
             }
             if (enrollResp && enrollResp.status === 401) {
+                // إعادة توليد البصمة — ممكن تكون البصمة القديمة انكشفت
+                try { resetFingerprint(cleanToken); } catch { }
                 // تأكد: هل التوكن فعلاً ميت؟
                 let reallyDead = false;
                 try {
@@ -1005,7 +1121,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
         runningTasks.set(key, ctrl);
 
         try {
-            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet });
+            const completed = await runQuest({ dmMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet, token: cleanToken });
             if (completed) {
                 try { incrementQuestStats(userId, qName); } catch { }
                 if (sendClaimReminder && !quiet && shouldSendClaimReminder(userId)) {
@@ -1096,7 +1212,7 @@ async function autoSolveQuest({ user, token, qId, qName, questConfig, speedMode 
 
     try {
         const completed = await runQuest({
-            dmMessage: silentMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet,
+            dmMessage: silentMessage, headers, qId, qName, questConfig, speedMode, ctrl, lang, quiet, token: cleanToken,
         });
         if (completed) {
             try { incrementQuestStats(user.id, qName); } catch { }

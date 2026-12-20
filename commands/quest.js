@@ -15,7 +15,7 @@ const {
 } = require('discord.js');
 
 const fetch = require('node-fetch');
-const { getHeaders, sanitizeToken } = require('../utils/headers');
+const { getHeaders, sanitizeToken, resetFingerprint, rotateSessionIds } = require('../utils/headers');
 const { EMOJIES } = require('../utils/emojis');
 const {
     getToken, setToken, getUserStats, getFirstToken, getTokenRow,
@@ -33,10 +33,33 @@ const { config } = require('../utils/config');
 const userQuestState = new Map();
 
 // كولداون أطول = أقل ضغط على ديسكورد وأقل Rate Limit بعد 3 مهام
-const COOLDOWN_NORMAL = 360; // 6 دقائق بين المهام اليدوية
-const COOLDOWN_VIP = 420;    // 7 دقائق بين مهام Auto All
+const COOLDOWN_NORMAL = 360; // 6 دقائق بين المهام اليدوية (أساس)
+const COOLDOWN_VIP = 420;    // 7 دقائق بين مهام Auto All (أساس)
 
-/** Estimate total Auto All time: sum of quest minutes + cooldowns between them */
+/**
+ * كولداون بشري متغير بين المهام
+ * - أساس ± تباين عشوائي
+ * - أحياناً راحة أطول (كأنه الشخص وقف شوي)
+ */
+function humanCooldownSec(baseSec, options = {}) {
+    const {
+        variancePct = 0.22,       // ±22% تباين
+        longBreakChance = 0.18,   // احتمال راحة أطول
+        longBreakMin = 90,        // أقل راحة إضافية (ثواني)
+        longBreakMax = 280,       // أعلى راحة إضافية
+        minSec = 180,
+    } = options;
+
+    let sec = baseSec * (1 + (Math.random() * 2 - 1) * variancePct);
+    if (Math.random() < longBreakChance) {
+        sec += longBreakMin + Math.random() * (longBreakMax - longBreakMin);
+    }
+    // تباين صغير إضافي عشان ما تتكرر نفس المدة
+    sec += (Math.random() - 0.5) * 40;
+    return Math.max(minSec, Math.round(sec));
+}
+
+/** Estimate total Auto All time: sum of quest minutes + average human cooldowns */
 function estimateQueueTime(quests, cooldownSec) {
     let totalSec = 0;
     const n = quests.length;
@@ -44,7 +67,9 @@ function estimateQueueTime(quests, cooldownSec) {
         const info = extractQuestInfo(q);
         totalSec += (info.minutes || 0) * 60;
     }
-    if (n > 1) totalSec += (n - 1) * cooldownSec;
+    // متوسط كولداون بشري (أساس + هامش راحة)
+    const avgCooldown = Math.round(cooldownSec * 1.12);
+    if (n > 1) totalSec += (n - 1) * avgCooldown;
     const mins = Math.ceil(totalSec / 60);
     if (mins < 1) return { totalSec, label: '<1m', mins: 1 };
     if (mins < 60) return { totalSec, label: `~${mins}m`, mins };
@@ -56,21 +81,29 @@ function estimateQueueTime(quests, cooldownSec) {
 async function waitQuestCooldown(interaction, state, nextQuestName, cooldownSec, lang) {
     const deadline = Date.now() + cooldownSec * 1000;
     let lastDisplayedSecond = null;
+    // تحديث الواجهة كل 12–18 ثانية بشكل غير منتظم (أسلوب بشري)
+    let nextUiTick = 12 + Math.floor(Math.random() * 7);
 
     while (state.isRunning) {
         const remainingSeconds = Math.ceil((deadline - Date.now()) / 1000);
         if (remainingSeconds <= 0) break;
 
-        if (remainingSeconds % 15 === 0 && remainingSeconds !== lastDisplayedSecond) {
+        if (remainingSeconds <= nextUiTick || (remainingSeconds % nextUiTick === 0 && remainingSeconds !== lastDisplayedSecond)) {
             lastDisplayedSecond = remainingSeconds;
+            nextUiTick = 12 + Math.floor(Math.random() * 8);
             try {
+                const mins = Math.floor(remainingSeconds / 60);
+                const secs = remainingSeconds % 60;
+                const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
                 await interaction.editReply({
-                    content: `${t(lang, 'cooldown_wait', { name: nextQuestName, sec: remainingSeconds })}\n⏹️ Stop يلغي الانتظار والطابور`,
+                    content: `${t(lang, 'cooldown_wait', { name: nextQuestName, sec: remainingSeconds })}\n⏳ باقي تقريباً **${timeStr}**\n⏹️ Stop يلغي الانتظار والطابور`,
                     components: [buildStopOnlyButton()],
                 });
             } catch { }
         }
-        await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
+        // نوم متغير شوي بدل ثانية ثابتة
+        const tick = Math.min(900 + Math.floor(Math.random() * 400), Math.max(200, deadline - Date.now()));
+        await new Promise(resolve => setTimeout(resolve, tick));
     }
 
     if (state.isRunning) {
@@ -881,6 +914,13 @@ async function handleQuestInteraction(client, interaction) {
                 });
             } catch { }
 
+            // تأخير بشري قصير قبل بدء كل مهمة في الطابور
+            if (i > 0 && state.isRunning) {
+                await new Promise(r => setTimeout(r, 1500 + Math.floor(Math.random() * 3500)));
+            } else if (i === 0 && state.isRunning) {
+                await new Promise(r => setTimeout(r, 800 + Math.floor(Math.random() * 2200)));
+            }
+
             let ok = await solveQuest({
                 interaction,
                 userId,
@@ -918,13 +958,14 @@ async function handleQuestInteraction(client, interaction) {
                     break;
                 }
                 const parts = ok.split(':');
-                // انتظار أطول من اللي ديسكورد يطلبه + حد أدنى 2 دقيقة
-                const retrySec = Math.max(120, Math.ceil((parseInt(parts[1], 10) || 120) * 1.5));
+                // انتظار أطول من اللي ديسكورد يطلبه + تباين بشري
+                const baseRetry = Math.max(120, Math.ceil((parseInt(parts[1], 10) || 120) * 1.5));
+                const retrySec = Math.round(baseRetry * (1.05 + Math.random() * 0.35)); // +5% إلى +40%
                 try {
                     await interaction.editReply({
                         content: [
                             '⛔ **بلعت Rate Limit**',
-                            `⏳ بنتظر **${retrySec} ثانية** لين ينفك...`,
+                            `⏳ بننتظر تقريباً **${Math.ceil(retrySec / 60)} دقائق** لين ينفك...`,
                             `بعدين البوت يكمل لحاله على **${info.questName}**`,
                             `✅ ${okCount} · ❌ ${failCount}`,
                             '',
@@ -993,19 +1034,24 @@ async function handleQuestInteraction(client, interaction) {
 
             if (i < quests.length - 1) {
                 const nextInfo = extractQuestInfo(quests[i + 1]);
-                // بعد كل مهمتين ناجحتين: راحة إضافية عشان ما يتراكم Rate Limit
-                let extraCooldown = 0;
-                if (okCount > 0 && okCount % 2 === 0) {
-                    extraCooldown = 180; // +3 دقائق
-                }
-                const waitSec = cooldown + extraCooldown;
-                if (extraCooldown > 0) {
+                // كولداون بشري متغير بين المهام (بدل رقم ثابت)
+                let waitSec = humanCooldownSec(cooldown, {
+                    variancePct: 0.25,
+                    longBreakChance: 0.20,
+                    longBreakMin: 100,
+                    longBreakMax: 320,
+                    minSec: 200,
+                });
+                // بعد كل 2–3 مهام ناجحة: احتمال راحة أطول (أسلوب بشري)
+                if (okCount > 0 && okCount % (2 + (okCount % 2)) === 0) {
+                    const extra = 120 + Math.floor(Math.random() * 200); // +2–5 دقائق عشوائي
+                    waitSec += extra;
                     try {
                         await interaction.editReply({
                             content: [
                                 `⏸️ راحة إضافية بعد **${okCount}** مهام ناجحة`,
-                                `⏳ انتظار **${Math.ceil(waitSec / 60)} دقائق** قبل **${nextInfo.questName}**`,
-                                'عشان نقلل احتمال Rate Limit',
+                                `⏳ انتظار تقريباً **${Math.ceil(waitSec / 60)} دقائق** قبل **${nextInfo.questName}**`,
+                                'عشان نقلل احتمال Rate Limit ونبدو بشري أكثر',
                                 '',
                                 '⏹️ Stop يلغي الانتظار والطابور',
                             ].join('\n'),
@@ -1015,6 +1061,25 @@ async function handleQuestInteraction(client, interaction) {
                 }
                 const cont = await waitQuestCooldown(interaction, state, nextInfo.questName, waitSec, lang);
                 if (!cont) break;
+
+                // تدوير بصمة العميل بين المهام (إخفاء النمط الثابت)
+                if (state.isRunning && state.token) {
+                    try {
+                        // كل مهمة أو مهمتين: تدوير session ids
+                        // كل 3–4 مهام: إعادة توليد بصمة كاملة (OS/UA مختلف)
+                        if (okCount > 0 && okCount % (3 + (okCount % 2)) === 0) {
+                            resetFingerprint(state.token);
+                        } else {
+                            rotateSessionIds(state.token);
+                        }
+                    } catch { }
+                }
+
+                // تأخير بشري قصير قبل بدء المهمة الجاية (كأن الشخص اختارها يدوياً)
+                if (state.isRunning) {
+                    const preStart = 2500 + Math.floor(Math.random() * 6000);
+                    await new Promise(r => setTimeout(r, preStart));
+                }
             }
         }
 
@@ -1364,15 +1429,16 @@ async function resumeRunningQueues(client) {
                         break;
                     }
                     const parts = ok.split(':');
-                    const retrySec = Math.max(30, parseInt(parts[1], 10) || 120);
+                    const baseRetry = Math.max(120, parseInt(parts[1], 10) || 120);
+                    const retrySec = Math.round(baseRetry * (1.1 + Math.random() * 0.4));
                     try {
                         await user.send({
-                            content: `⛔ بلعت Rate Limit — بنتظر **${retrySec}s** ثم نكمل **${info.questName}**`,
+                            content: `⛔ بلعت Rate Limit — بنتظر تقريباً **${Math.ceil(retrySec / 60)} دقائق** ثم نكمل **${info.questName}**`,
                         });
                     } catch { }
                     const deadline = Date.now() + retrySec * 1000;
                     while (state.isRunning && Date.now() < deadline) {
-                        await new Promise(r => setTimeout(r, 1000));
+                        await new Promise(r => setTimeout(r, 1200 + Math.floor(Math.random() * 800)));
                     }
                     if (!state.isRunning) break;
                     ok = await solveQuest({
@@ -1423,10 +1489,28 @@ async function resumeRunningQueues(client) {
                 if (!state.isRunning) break;
 
                 if (i < quests.length - 1) {
-                    // cooldown بسيط بدون interaction
-                    const until = Date.now() + cooldown * 1000;
+                    // كولداون بشري متغير عند استكمال الطابور بعد ريستارت
+                    const waitSec = humanCooldownSec(cooldown, {
+                        variancePct: 0.25,
+                        longBreakChance: 0.18,
+                        longBreakMin: 90,
+                        longBreakMax: 280,
+                        minSec: 200,
+                    });
+                    const until = Date.now() + waitSec * 1000;
                     while (state.isRunning && Date.now() < until) {
-                        await new Promise(r => setTimeout(r, 2000));
+                        await new Promise(r => setTimeout(r, 1500 + Math.floor(Math.random() * 1000)));
+                    }
+                    // تدوير بصمة العميل بين المهام
+                    if (state.isRunning && token) {
+                        try {
+                            if (okCount > 0 && okCount % 3 === 0) resetFingerprint(token);
+                            else rotateSessionIds(token);
+                        } catch { }
+                    }
+                    // تأخير قصير قبل المهمة الجاية
+                    if (state.isRunning) {
+                        await new Promise(r => setTimeout(r, 2000 + Math.floor(Math.random() * 5000)));
                     }
                 }
             }
