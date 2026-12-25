@@ -107,6 +107,8 @@ client.on('interactionCreate', async (interaction) => {
                     return await startModule.handleStart(client, interaction);
                 case 'script':
                     return await tokenModule.handleScript(client, interaction);
+                case 'proxy':
+                    return await tokenModule.handleProxy(client, interaction);
                 case 'quest':
                     return await questModule.handleQuest(client, interaction);
                 case 'vip-quest':

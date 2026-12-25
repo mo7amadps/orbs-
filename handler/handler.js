@@ -27,6 +27,9 @@ const CLAIM_REMINDER_MS = 3 * 60 * 1000; // 3 دقائق
 // Map: `${userId}_${qId}` => { cancelled: bool }
 const runningTasks = new Map();
 
+// المستخدم الحالي للمهمة (MAX_CONCURRENT=1 فيسمح بمتغير عام للبروكسي)
+let activeQuestUserId = null;
+
 // ─── Rate-limit safe concurrency (Discord tightened quest routes in 2026) ───
 // مهمة واحدة فقط على مستوى السيرفر — أقل 429 بعد عدة مهام متتالية
 const MAX_CONCURRENT = 1;
@@ -323,15 +326,23 @@ async function safeEdit(dmMessage, payload) {
  * - يحترم retry_after + X-RateLimit-Scope
  * - retries قليلة عشان ما نضاعف الـ 429 (كل 429 يحسب invalid request)
  */
-async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000, maxWait = 120, token = null } = {}) {
+async function fetchWithRetry(url, options = {}, { retries = 2, baseDelay = 2000, maxWait = 120, token = null, userId = null } = {}) {
     let lastErr = null;
     const authToken = token || (options.headers && (options.headers.Authorization || options.headers.authorization)) || null;
+
+    // بروكسي: طلبات Discord تطلع من IP سكني بدل Railway → يقلل طرد الجلسة 401
+    let agent = null;
+    try {
+        const { getFetchAgent } = require('../utils/proxy');
+        agent = getFetchAgent(userId || activeQuestUserId);
+    } catch { }
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
             if (authToken) await waitTokenCooldown(authToken);
 
-            const resp = await enqueueApi(() => fetch(url, options));
+            const opts = agent ? { ...options, agent } : options;
+            const resp = await enqueueApi(() => fetch(url, opts));
 
             if (resp.status === 429) {
                 let waitSec = 15 * Math.pow(2, attempt);
@@ -992,6 +1003,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
     const quiet = getQuietMode(userId);
 
     await acquireRunSlot(!!isVip);
+    activeQuestUserId = userId;
     try {
         let dmMessage;
         try {
@@ -1069,7 +1081,12 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
                 // تأكد: هل التوكن فعلاً ميت؟
                 let reallyDead = false;
                 try {
-                    const check = await fetch('https://discord.com/api/v9/users/@me', { headers });
+                    let checkAgent = null;
+                    try {
+                        const { getFetchAgent } = require('../utils/proxy');
+                        checkAgent = getFetchAgent(userId);
+                    } catch { }
+                    const check = await fetch('https://discord.com/api/v9/users/@me', checkAgent ? { headers, agent: checkAgent } : { headers });
                     reallyDead = check.status === 401 || check.status === 403;
                 } catch { reallyDead = true; }
 
@@ -1080,7 +1097,10 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
                     } catch { }
                     await safeEdit(dmMessage, buildProgressComponents(qName, [
                         `${EMOJIES.error} التوكن انرفض (401) — ديسكورد غيّره أو أبطله.`,
-                        'سجّل دخول من المتصفح وجيب توكن جديد من `/script`.',
+                        'غالباً بسبب اختلاف IP (Railway ≠ بيتك).',
+                        '1) اضبط بروكسي سكني: `/proxy action:set url:...`',
+                        '2) سكّر ديسكورد → توكن جديد من `/script`',
+                        '3) حط التوكن وشغّل مرة ثانية',
                         '⚠️ لا تلصق التوكن في الشات العام.',
                     ]));
                 } else {
@@ -1143,6 +1163,7 @@ async function solveQuest({ interaction, token, qId, qName, questConfig, speedMo
             runningTasks.delete(key);
         }
     } finally {
+        activeQuestUserId = null;
         releaseRunSlot();
     }
 }
@@ -1156,6 +1177,7 @@ async function autoSolveQuest({ user, token, qId, qName, questConfig, speedMode 
     const lang = getLanguage(user.id) || 'en';
     // VIP Auto: always quiet progress (reminder-only mode)
     const quiet = true;
+    activeQuestUserId = user.id;
 
     const enrollBody = {
         location: 11,
@@ -1234,6 +1256,7 @@ async function autoSolveQuest({ user, token, qId, qName, questConfig, speedMode 
         return completed;
     } finally {
         runningTasks.delete(key);
+        activeQuestUserId = null;
     }
 }
 

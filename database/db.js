@@ -123,12 +123,42 @@ function initDb() {
         'ALTER TABLE token ADD COLUMN token_valid INTEGER DEFAULT 1',
         'ALTER TABLE token ADD COLUMN quiet_mode INTEGER DEFAULT 0',
         'ALTER TABLE token ADD COLUMN started INTEGER DEFAULT 0',
+        'ALTER TABLE token ADD COLUMN proxy_url TEXT',
     ];
     for (const sql of migrations) {
         try { database.exec(sql); } catch (_) {}
     }
 
     console.log('[DB] Database initialized successfully.');
+}
+
+// ---------- Proxy helpers (IP matching for Discord token) ----------
+
+function setUserProxyUrl(userId, proxyUrl) {
+    const id = String(userId);
+    let clean = proxyUrl == null ? null : String(proxyUrl).trim();
+    if (clean === '') clean = null;
+    // تأكد الصف موجود
+    const row = getTokenRow(id);
+    if (!row) {
+        // صف فاضي عشان نخزن البروكسي حتى قبل التوكن
+        getDb().prepare('INSERT OR IGNORE INTO token (user_id, token, token_valid) VALUES (?, ?, 0)').run(id, '');
+    }
+    getDb().prepare('UPDATE token SET proxy_url = ? WHERE user_id = ?').run(clean, id);
+    return clean;
+}
+
+function getUserProxyUrl(userId) {
+    try {
+        const row = getDb().prepare('SELECT proxy_url FROM token WHERE user_id = ?').get(String(userId));
+        return (row && row.proxy_url) ? String(row.proxy_url).trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+function clearUserProxyUrl(userId) {
+    return setUserProxyUrl(userId, null);
 }
 
 // ---------- Token helpers ----------
@@ -477,4 +507,7 @@ module.exports = {
     getActiveQueue,
     deleteActiveQueue,
     getRunningQueues,
+    setUserProxyUrl,
+    getUserProxyUrl,
+    clearUserProxyUrl,
 };
