@@ -56,22 +56,52 @@ function guideFor(platform) {
     }
     if (platform === 'android') {
         return [
-            '### 📱 أندرويد',
+            '### 📱 أندرويد — أداة row (Via)',
             '',
-            'التطبيق الرسمي **ما فيه** كونسول. استخدم متصفح:',
+            'التطبيق الرسمي **ما فيه** كونسول. استخدم **Via** + أداة row الرسمية.',
             '',
-            '**الأضمن — Network في Kiwi:**',
-            '1. ثبّت **Kiwi Browser**',
-            '2. افتح `discord.com/app` وسجّل دخول',
-            '3. القائمة `⋮` → **Developer tools**',
-            '4. تبويب **Network** → Filter: `api`',
-            '5. حدّث الصفحة أو افتح شات',
-            '6. اضغط طلب → Headers → **authorization**',
+            '**التثبيت:**',
+            '1. ثبّت متصفح **Via** + دعم Userscript',
+            '2. أضف سكربت من الريبو:',
+            'https://github.com/mo7amadps/row-tools',
+            '  ملف: `row-token.user.js`',
+            '3. افتح https://discord.com/app وسجّل دخول',
+            '4. الكونسول → اكتب: `__rowToken()` → Enter',
+            '5. التوكن يننسخ — الصقه في `/quest` أو `/vip-quest`',
             '',
-            '**بديل — Console (أحياناً يشتغل):**',
-            'الصق كود الأندرويد تحت في Console',
+            '**رابط الكود:**',
+            'https://cdn.jsdelivr.net/gh/mo7amadps/row-tools@main/row-token.js',
             '',
-            '💡 أسهل مرة واحدة من **الكمبيوتر** (Network) والتوكن يشتغل مع البوت من أي جهاز.',
+            'إذا فشل → زر **Network احتياطي** في `/script`',
+            '',
+            '📖 شرح:',
+            'https://discord.com/channels/1546826844697919541/1575513726289846292',
+        ].join('\n');
+    }
+    if (platform === 'network') {
+        return [
+            '### 📡 Network — الطريقة الاحتياطية المضمونة',
+            '',
+            'تشتغل حتى لو انكسر أي سكربت Console.',
+            '',
+            '**على الكمبيوتر أو Kiwi / Via (مع أدوات المطوّر):**',
+            '1. افتح https://discord.com/app وسجّل دخولك',
+            '2. اضغط `F12` (أو قائمة المتصفح → Developer tools)',
+            '3. تبويب **Network**',
+            '4. في خانة Filter اكتب: `api`',
+            '5. حدّث الصفحة `Ctrl+R` أو افتح أي شات/سيرفر',
+            '6. من القائمة اضغط أي طلب (مثل `users/@me` أو `science`)',
+            '7. **Headers** → **Request Headers**',
+            '8. انسخ قيمة **authorization** كاملة',
+            '  (سلسلة طويلة — بدون كلمة Bearer إذا ظهرت)',
+            '',
+            '9. الصقها في البوت:',
+            '`/quest token: التوكن` أو `/vip-quest token: التوكن`',
+            '',
+            '📖 شرح إضافي:',
+            'https://discord.com/channels/1546826844697919541/1575513726289846292',
+            '',
+            '⚠️ لا تلصق التوكن في شات عام.',
         ].join('\n');
     }
     if (platform === 'via') {
@@ -95,17 +125,23 @@ function guideFor(platform) {
             '📖 شرح أوسع إذا ما فهمت:',
             'https://discord.com/channels/1546826844697919541/1575513726289846292',
             '',
-            'إذا فشل الاستخراج: Network → Filter `api` → authorization',
+            'إذا فشل الاستخراج → زر **Network احتياطي** في `/script`',
         ].join('\n');
     }
     // ios
     return [
         '### 🍎 آيفون / آيباد',
         '',
-        '**موصى به: كمبيوتر** أو عضو يجيب التوكن من Via/PC',
-        '1. من لابتوب افتح discord.com/app',
-        '2. اتبع **Desktop → Network**',
-        '3. انسخ التوكن واستخدمه مع البوت من جوالك',
+        'iOS صعب فيه كونسول. **الأفضل:**',
+        '',
+        '**1) من كمبيوتر / أندرويد (Via):**',
+        'استخدم أداة **row** من الريبو:',
+        'https://github.com/mo7amadps/row-tools',
+        'أو زر **Via** / **Network احتياطي** في `/script`',
+        'ثم الصق التوكن بالبوت من الآيفون عادي.',
+        '',
+        '**2) احتياطي Network من كمبيوتر:**',
+        'discord.com/app → F12 → Network → Filter `api` → authorization',
         '',
         '📖 شرح:',
         'https://discord.com/channels/1546826844697919541/1575513726289846292',
@@ -120,9 +156,12 @@ async function handleScript(client, interaction) {
     await interaction.deferReply({ ephemeral: true });
 
     const row1 = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('script_plat_desktop').setLabel('كمبيوتر / PC').setStyle(ButtonStyle.Primary).setEmoji('💻'),
         new ButtonBuilder().setCustomId('script_plat_via').setLabel('Via (موصى)').setStyle(ButtonStyle.Success).setEmoji('🌐'),
+        new ButtonBuilder().setCustomId('script_plat_network').setLabel('Network احتياطي').setStyle(ButtonStyle.Primary).setEmoji('📡'),
+        new ButtonBuilder().setCustomId('script_plat_desktop').setLabel('كمبيوتر Console').setStyle(ButtonStyle.Secondary).setEmoji('💻'),
         new ButtonBuilder().setCustomId('script_plat_android').setLabel('أندرويد').setStyle(ButtonStyle.Secondary).setEmoji('📱'),
+    );
+    const row2 = new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('script_plat_ios').setLabel('آيفون').setStyle(ButtonStyle.Secondary).setEmoji('🍎'),
     );
 
@@ -136,8 +175,9 @@ async function handleScript(client, interaction) {
         '2. اتبع الخطوات',
         '3. انسخ التوكن → `/quest` أو `/vip-quest`',
         '',
-        '🌐 **Via (أندرويد):** الأداة الرسمية row — آمنة ومحلية',
-        '💻 **كمبيوتر:** Network أو Console',
+        '🌐 **Via:** أداة row الرسمية (آمنة)',
+        '📡 **Network:** احتياطي مضمون إذا فشل أي سكربت',
+        '💻 **Console:** كود للمتصفح على الكمبيوتر',
         '',
         '📖 شرح مصوّر/تفصيلي إذا ما فهمت:',
         'https://discord.com/channels/1546826844697919541/1575513726289846292',
@@ -145,7 +185,7 @@ async function handleScript(client, interaction) {
         '⚠️ لا تشارك التوكن في الشات العام.',
     ].join('\n');
 
-    const replyOpts = { content, components: [row1] };
+    const replyOpts = { content, components: [row1, row2] };
     const videoPath = path.join(__dirname, '..', 'video.mp4');
     if (fs.existsSync(videoPath)) {
         replyOpts.files = [new AttachmentBuilder(videoPath, { name: 'how-to-token.mp4' })];
@@ -171,24 +211,34 @@ async function sendPlatformGuide(interaction, platform) {
             '',
             '💡 إذا الاثنين طلعوا undefined → استخدم **Network** من الشرح فوق (أضمن).',
         ].join('\n');
-    } else if (platform === 'via') {
+    } else if (platform === 'via' || platform === 'android') {
         codeBlock = [
-            '### 📋 بعد التثبيت على Via',
-            'على صفحة discord.com/app في الكونسول:',
+            '### 📋 أداة row (Via)',
+            'بعد تثبيت `row-token.user.js` من الريبو، على discord.com/app في الكونسول:',
             '```js',
             '__rowToken()',
             '```',
             '',
             'الريبو: https://github.com/mo7amadps/row-tools',
+            'الكود: https://cdn.jsdelivr.net/gh/mo7amadps/row-tools@main/row-token.js',
+            'إذا فشل → زر **Network احتياطي**',
+        ].join('\n');
+    } else if (platform === 'ios') {
+        codeBlock = [
+            '### 📋 ملاحظة آيفون',
+            'ما في سكربت كونسول موثوق على iOS.',
+            'استخدم Via من أندرويد أو Network من كمبيوتر، ثم الصق التوكن بالبوت.',
+            '',
+            'الريبو: https://github.com/mo7amadps/row-tools',
+        ].join('\n');
+    } else if (platform === 'network') {
+        codeBlock = [
+            '### 📋 تذكير سريع',
+            'Filter: `api` → طلب → Headers → **authorization**',
+            'ما تحتاج أي كود Console.',
         ].join('\n');
     } else {
-        const code = TOKEN_SCRIPTS[platform] || '';
-        codeBlock = [
-            '### 📋 الكود — انسخه كامل',
-            '```js',
-            code,
-            '```',
-        ].join('\n');
+        codeBlock = '';
     }
 
     const body = [
@@ -216,7 +266,7 @@ async function sendPlatformGuide(interaction, platform) {
 async function handleTokenInteraction(client, interaction) {
     if (interaction.isButton() && interaction.customId.startsWith('script_plat_')) {
         const platform = interaction.customId.replace('script_plat_', '');
-        if (!['android', 'ios', 'desktop', 'via'].includes(platform)) {
+        if (!['android', 'ios', 'desktop', 'via', 'network'].includes(platform)) {
             return interaction.reply({ content: '❌ Unknown platform.', ephemeral: true });
         }
         await interaction.deferUpdate().catch(() => {});
